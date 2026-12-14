@@ -6,6 +6,7 @@ import os
 import sys
 import tempfile
 from decimal import Decimal
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import test_cov_deep  # noqa: E402,F401  复用 Fake 对象与已初始化的运行时
@@ -94,6 +95,22 @@ def test_singleton():
     S.write_health("/proc/definitely/not/here/health", "x")
     check("write_health OSError 吞掉", True)
 
+    from gshop.healthcheck import MAX_HEARTBEAT_AGE, is_healthy
+
+    check("心跳文件缺失", not is_healthy(hp + ".missing"))
+    check("目录不能充当心跳", not is_healthy(tmp))
+    stamp = os.stat(hp).st_mtime
+    with patch("gshop.healthcheck.time.time", return_value=stamp + MAX_HEARTBEAT_AGE):
+        check("心跳有效期边界", is_healthy(hp))
+    with patch("gshop.healthcheck.time.time", return_value=stamp + MAX_HEARTBEAT_AGE + 1):
+        check("心跳超过有效期", not is_healthy(hp))
+    with patch("gshop.healthcheck.time.time", return_value=stamp - 1):
+        check("未来时间无效", not is_healthy(hp))
+    S.write_health(hp, "")
+    check("启动前空心跳无效", not is_healthy(hp))
+    S.write_health(hp, "alive")
+    check("恢复写入即健康", is_healthy(hp))
+
 
 # ======================================================================
 # tasks：spawn / drain
@@ -128,6 +145,19 @@ def test_tasks_registry():
         await asyncio.gather(t4, return_exceptions=True)
         await asyncio.sleep(0)
         check("取消任务不报警", T.pending_count() == 0)
+
+        # 供需分发会在结束前启动广播，等待第一批任务后还要继续等待广播。
+        async def _parent():
+            await asyncio.sleep(0)
+            return T.spawn(_slow(), name="broadcast")
+
+        parent = T.spawn(_parent(), name="distribute")
+        await T.drain(timeout=2)
+        check("派生广播完成后才返回", parent.result().done() and T.pending_count() == 0)
+
+        blocked = T.spawn(asyncio.Event().wait(), name="blocked")
+        await T.drain(timeout=0.01)
+        check("超时取消未完成的任务", blocked.cancelled() and T.pending_count() == 0)
 
     run(_runner())
 
@@ -706,6 +736,7 @@ def test_main_module():
     check("HEALTH_FILE 默认可写路径", isinstance(M.HEALTH_FILE, str) and M.HEALTH_FILE)
     check("ALLOWED_UPDATES 四项", len(M.ALLOWED_UPDATES) == 4, M.ALLOWED_UPDATES)
     check("post_init 可调用", callable(M.post_init))
+    check("post_stop 可调用", callable(M.post_stop))
     check("post_shutdown 可调用", callable(M.post_shutdown))
     check("tag_request_id 可调用", callable(M.tag_request_id))
     check("on_my_chat_member 可调用", callable(M.on_my_chat_member))
@@ -738,47 +769,45 @@ def test_main_module():
     run(M.tag_request_id(FakeUpdate(USER1), _CtxNoData()))
     check("tag_request_id user_data 为 None 不抛", True)
 
-    # post_shutdown：drain + aclose
-    run(M.post_shutdown(None))
-    check("post_shutdown 不抛", True)
+    from gshop import jobs, tasks
+    from gshop.healthcheck import is_healthy
 
-    # post_init：会用 spawn 拉起 6 个常驻任务，这里换成假函数避免真跑
-    saved = {}
-    names = ("auto_check_recharges", "auto_check_chain_recharges", "auto_grab_housekeeping",
-             "daily_report", "auto_backup", "auto_heartbeat")
-    for n in names:
-        saved[n] = getattr(M, n)
-    spawned = []
+    async def _lifecycle(app):
+        check("定时任务到期仍继续运行", not await jobs._wait_for_stop(asyncio.Event(), 0))
+        await app.post_init(app)
+        await asyncio.sleep(0)
+        running = [t for t in asyncio.all_tasks() if t.get_name().startswith("job.")]
+        check("post_init 拉起 6 个任务", len(running) == 6)
+        check("post_init 任务名", {"job.health", "job.grab"} <= {t.get_name() for t in running})
+        check("初始化后有心跳", is_healthy(M.HEALTH_FILE))
+        notification = tasks.spawn(asyncio.sleep(0, result="sent"), name="notify")
+        await asyncio.wait_for(app.post_stop(app), timeout=2)
+        check("关闭客户端前通知已完成", notification.result() == "sent")
+        check("六个常驻任务均正常返回", all(t.done() and not t.cancelled() and t.exception() is None for t in running))
+        check("停机清空任务和心跳", tasks.pending_count() == 0 and not is_healthy(M.HEALTH_FILE))
+        await app.post_shutdown(app)
+        check("post_shutdown 收尾可重复", tasks.pending_count() == 0)
 
-    def _mk(n, **kw):
-        async def _c(*a, **k):
-            return None
-        _c.__name__ = n
-        return _c
+        # 轮询启动中断时，PTB 没有调用 post_stop。
+        await app.post_init(app)
+        await asyncio.sleep(0)
+        await asyncio.wait_for(app.post_shutdown(app), timeout=2)
+        check("启动中断也释放任务及心跳", tasks.pending_count() == 0 and not is_healthy(M.HEALTH_FILE))
 
-    boom = {"v": False}
-
-    def _spawn(coro, name=""):
-        spawned.append(name)
-        try:
-            coro.close()
-        except Exception:
-            pass
-
-        class _T:
-            def cancel(self):
-                pass
-
-        return _T()
-
-    saved_spawn = M.spawn
-    M.spawn = _spawn
-    try:
-        run(M.post_init(None))
-    finally:
-        M.spawn = saved_spawn
-    check("post_init 拉起 6 个任务", len(spawned) == 6, spawned)
-    check("post_init 任务名", "job.health" in spawned and "job.grab" in spawned, spawned)
+    # 使用真实 Builder 装配钩子，拦住轮询，不连接 Telegram。
+    with (
+        patch.object(M, "HEALTH_FILE", os.path.join(test_cov_deep._TMP, "bot.health")),
+        patch.object(M, "acquire_lock"),
+        patch.object(M.service, "set_bot"),
+        patch.object(M.stock, "set_bot"),
+        patch.object(M.grab, "set_bot"),
+        patch.object(M.Application, "run_polling", autospec=True) as polling,
+    ):
+        M.write_health(M.HEALTH_FILE, "previous run")
+        M.main()
+        check("新实例启动时重置上次心跳", not is_healthy(M.HEALTH_FILE))
+        check("运行日志写入测试目录", str(M.LOG_FILE.parent) == os.environ["LOG_DIR"])
+        run(_lifecycle(polling.call_args.args[0]))
 
     # on_my_chat_member：四分支
     class _MChat:

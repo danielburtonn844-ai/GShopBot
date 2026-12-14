@@ -1,10 +1,12 @@
 """后台任务（v2.5.0）：充值轮询、链上监听、经营日报、自动备份。
 
-四个常驻协程由 post_init 统一拉起：
+六个常驻协程由 post_init 统一拉起：
 - auto_check_recharges：每 60 秒轮询支付平台待支付充值单，到账自动加分并通知
 - auto_check_chain_recharges：每 45 秒轮询冷钱包链上入账（v2.5.0），匹配单号/尾数自动入账
+- auto_grab_housekeeping：每 60 秒检查抢单超时、预警和解冻
 - daily_report：每天 08:05（本地时区）给全体管理员推送昨日/累计经营日报
 - auto_backup：每天 04:30（本地时区）备份数据库到 backups/，保留最近 7 份
+- auto_heartbeat：每 30 秒写一次事件循环心跳
 
 所有任务循环都带异常兜底：单次失败只记日志，绝不让协程退出。
 """
@@ -17,8 +19,10 @@ import os
 import sqlite3
 from datetime import datetime, timedelta
 
+from .healthcheck import HEARTBEAT_INTERVAL
 from .models import LOCAL_TZ, now_iso
 from .runtime import BASE_DIR, VERSION, db, grab, service
+from .singleton import write_health
 
 logger = logging.getLogger(__name__)
 
@@ -27,14 +31,25 @@ BACKUP_DIR = os.path.join(BASE_DIR, "backups")
 BACKUP_KEEP = 7
 
 
+async def _wait_for_stop(stop: asyncio.Event | None, delay: float) -> bool:
+    """等待下一轮。停机信号只打断间隔等待，让正在处理的一轮正常收尾。"""
+    if stop is None:
+        await asyncio.sleep(delay)
+        return False
+    try:
+        await asyncio.wait_for(stop.wait(), timeout=delay)
+        return True
+    except asyncio.TimeoutError:
+        return stop.is_set()
+
+
 # ==================================================================
 # 充值轮询
 # ==================================================================
 
-async def auto_check_recharges() -> None:
+async def auto_check_recharges(stop: asyncio.Event | None = None) -> None:
     """每 60 秒轮询一次待支付充值单，到账后自动加积分并通知。"""
-    while True:
-        await asyncio.sleep(60)
+    while not await _wait_for_stop(stop, 60):
         try:
             paid_list = await service.check_all_pending_recharges()
             for r in paid_list:
@@ -44,14 +59,13 @@ async def auto_check_recharges() -> None:
             logger.warning("自动轮询充值失败：%s", exc)
 
 
-async def auto_check_chain_recharges() -> None:
+async def auto_check_chain_recharges(stop: asyncio.Event | None = None) -> None:
     """每 45 秒轮询一次冷钱包链上入账（v2.5.0），匹配到待支付单自动加积分并通知。
 
     只在对应渠道开启且配置了收款地址时才会真正请求链上 API（见 check_chain_recharges），
     未开启时每轮空转一次内存判断，开销可忽略。
     """
-    while True:
-        await asyncio.sleep(45)
+    while not await _wait_for_stop(stop, 45):
         try:
             paid_list = await service.check_chain_recharges()
             for r in paid_list:
@@ -65,14 +79,13 @@ async def auto_check_chain_recharges() -> None:
 # 抢单后台三件套（v2.6.0）：超时释放重派 / 超时前预警 / 佣金到期解冻
 # ==================================================================
 
-async def auto_grab_housekeeping() -> None:
+async def auto_grab_housekeeping(stop: asyncio.Event | None = None) -> None:
     """每 60 秒扫一轮抢单模块的时效事务。
 
     三个子任务各自独立兜底，互不影响；抢单模块未开启（grab.enabled=False）时
     只做内存判断，开销可忽略。
     """
-    while True:
-        await asyncio.sleep(60)
+    while not await _wait_for_stop(stop, 60):
         try:
             await grab.check_warns()
         except Exception as exc:
@@ -138,10 +151,9 @@ def _daily_task_hour() -> int:
         return 8
 
 
-async def daily_report() -> None:
+async def daily_report(stop: asyncio.Event | None = None) -> None:
     """每天设定时刻给全体管理员推送经营日报（可在设置页关闭）。"""
-    while True:
-        await asyncio.sleep(_seconds_until(_daily_task_hour(), 5))
+    while not await _wait_for_stop(stop, _seconds_until(_daily_task_hour(), 5)):
         try:
             if not db.get_settings().get("daily_report_enabled", True):
                 continue
@@ -227,14 +239,13 @@ def _remove_quietly(path: str) -> None:
         pass
 
 
-async def auto_backup() -> None:
+async def auto_backup(stop: asyncio.Event | None = None) -> None:
     """每天 04:30 自动备份数据库（可在系统设置里关闭）。
 
     原实现没有读 `daily_backup_enabled`，管理员在面板上关掉自动备份后
     它照样每天跑——设置项形同虚设。
     """
-    while True:
-        await asyncio.sleep(_seconds_until(4, 30))
+    while not await _wait_for_stop(stop, _seconds_until(4, 30)):
         try:
             if not db.get_settings().get("daily_backup_enabled", True):
                 continue
@@ -243,17 +254,13 @@ async def auto_backup() -> None:
         except Exception as exc:
             logger.warning("自动备份失败：%s", exc)
 
-async def auto_heartbeat(health_file: str) -> None:
-    """P2-12: refresh the health file every 30s for the Docker HEALTHCHECK.
 
-    A live event loop is the signal: if polling or the process wedges,
-    the file stops being rewritten and the container gets restarted.
-    """
-    from .singleton import write_health
-
-    while True:
-        try:
+async def auto_heartbeat(health_file: str, stop: asyncio.Event | None = None) -> None:
+    """事件循环启动后更新心跳。停止和取消时清空标记。"""
+    try:
+        while True:
             write_health(health_file, now_iso())
-        except Exception as exc:
-            logger.warning("心跳写入失败：%s", exc)
-        await asyncio.sleep(30)
+            if await _wait_for_stop(stop, HEARTBEAT_INTERVAL):
+                return
+    finally:
+        write_health(health_file, "")

@@ -37,6 +37,9 @@ def check(name: str, cond: bool, detail: str = "") -> None:
 # ==================================================================
 def test_ui() -> None:
     print("\n=== UI 工具 ===")
+    # gshop.ui 会在导入时初始化 runtime.db。
+    tmp = tempfile.mkdtemp()
+    os.environ["SHOP_DB_PATH"] = os.path.join(tmp, "ui.db")
     from telegram import InlineKeyboardMarkup
 
     from gshop.ui import (
@@ -176,12 +179,9 @@ def test_ui() -> None:
     asyncio.new_event_loop().run_until_complete(reply_html(Msg(), "<b>hi</b>", kb([[("x", "y")]])))
     check("reply_html 发送成功", len(Msg.sent) == 1)
 
-    # audit / get_points 走真实库
-    tmp = tempfile.mkdtemp()
-    os.environ["SHOP_DB_PATH"] = os.path.join(tmp, "ui.db")
+    # audit / get_points 走临时库
     import gshop.runtime as rt
 
-    rt.db.__init__(os.environ["SHOP_DB_PATH"])  # 重建到临时库
     audit(100000000, "测试动作", "细节")
     logs = rt.db.list_audit_logs(limit=5)
     check("audit 写入操作日志", any("测试动作" in (row.action or "") for row in logs))

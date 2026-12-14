@@ -27,6 +27,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import sys
@@ -48,6 +49,7 @@ from telegram.ext import (
 from gshop.handlers_callback import on_callback
 from gshop.handlers_command import cmd_admin, cmd_grabber, cmd_start, on_error
 from gshop.handlers_message import on_message
+from gshop.healthcheck import DEFAULT_HEALTH_FILE
 from gshop.jobs import (
     auto_backup,
     auto_check_chain_recharges,
@@ -69,36 +71,41 @@ from gshop.tasks import drain, spawn
 # P2-13: structured JSON logs (logs/app.log, 10MB x 5 rotation).
 # stderr keeps plain text for foreground tailing.
 # LOG_JSON=0 falls back to plain text; LOG_DIR / LOG_MAX_BYTES / LOG_BACKUP_COUNT override.
-LOG_FILE = setup_logging()
+LOG_FILE = setup_logging(os.getenv("LOG_DIR") or "logs")
 logger = logging.getLogger(__name__)
 
 # P2-14: flock single instance lock.
-# P2-12: HEALTH_FILE is written at startup and refreshed by the heartbeat task,
-# which is what the Docker HEALTHCHECK probes.
-HEALTH_FILE = os.environ.get("HEALTH_FILE", "/tmp/gshop.health")
+HEALTH_FILE = os.environ.get("HEALTH_FILE", DEFAULT_HEALTH_FILE)
 
 
 async def post_init(app: Application) -> None:
     """启动后拉起常驻后台任务（每个任务内部自带异常兜底，不会退出）。"""
+    stop = asyncio.Event()
+    app.bot_data["stop_jobs"] = stop
     # 全部走 tasks.spawn() 持留引用：裸 create_task 的返回值没人接，
     # 事件循环只持弱引用，任务可能被 GC 掉，常驻轮询会静默消失。
-    spawn(auto_check_recharges(), name="job.recharges")
-    spawn(auto_check_chain_recharges(), name="job.chain")   # v2.5.0 冷钱包链上监听
-    spawn(auto_grab_housekeeping(), name="job.grab")        # v2.6.0 抢单超时/预警/佣金解冻
-    spawn(daily_report(), name="job.daily_report")
-    spawn(auto_backup(), name="job.backup")
-    spawn(auto_heartbeat(HEALTH_FILE), name="job.health")  # P2-12
+    spawn(auto_check_recharges(stop), name="job.recharges")
+    spawn(auto_check_chain_recharges(stop), name="job.chain")
+    spawn(auto_grab_housekeeping(stop), name="job.grab")
+    spawn(daily_report(stop), name="job.daily_report")
+    spawn(auto_backup(stop), name="job.backup")
+    spawn(auto_heartbeat(HEALTH_FILE, stop), name="job.health")
+
+
+async def post_stop(app: Application) -> None:
+    """Telegram 客户端关闭前，唤醒定时任务并等候已开始的通知和广播。"""
+    stop = app.bot_data.pop("stop_jobs", None)
+    if stop is not None:
+        stop.set()
+        await drain(timeout=10.0)
 
 
 async def post_shutdown(app: Application) -> None:
-    """停机收尾：把还在跑的后台任务（图册提交/群发/通知）等完再退。
-
-    注意必须在 post_shutdown 里做，不能在 run_polling 返回后做：
-    run_polling 返回时事件循环已关闭，那些 task 已经无法再被 await。
-    """
-    await drain(timeout=10.0)
-    # 释放 OkPay/KKPay 的常驻 httpx 连接池（N-P2-4）
-    await service.aclose()
+    """若初始化后轮询未能启动，PTB 会跳过 post_stop，在此补做收尾。"""
+    try:
+        await post_stop(app)
+    finally:
+        await service.aclose()
 
 
 async def on_grab_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -175,8 +182,8 @@ def main() -> None:
         logger.error("已有实例在运行，本次启动退出：%s", exc)
         sys.exit(2)
 
-    # P2-12: first health ping so the container is ready before polling starts.
-    write_health(HEALTH_FILE, "ok")
+    # 持久卷可能保留上个进程的心跳，初始化完成前应保持未就绪。
+    write_health(HEALTH_FILE, "")
 
     app = (
         Application.builder()
@@ -188,6 +195,7 @@ def main() -> None:
         # 会在启动最后一行抛 TypeError，进程直接退出。
         .concurrent_updates(True)
         .post_init(post_init)
+        .post_stop(post_stop)
         .post_shutdown(post_shutdown)
         .build()
     )

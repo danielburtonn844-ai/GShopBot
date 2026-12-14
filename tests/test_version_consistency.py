@@ -9,8 +9,10 @@ runtime=2.6.7 / main.py 注释=2.6.0 / README=2.6.7）。发版时改漏一处�
 """
 from __future__ import annotations
 
+import os
 import re
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent  # tests/ 的上一级＝仓库根
@@ -51,6 +53,9 @@ def main() -> int:
 
     check("gshop.VERSION 与文件一致", gshop.VERSION == raw, gshop.VERSION)
 
+    # runtime 在导入时建库，即使这里只需要版本号也要隔离数据。
+    tmp = tempfile.TemporaryDirectory(prefix="gshop_version_")
+    os.environ["SHOP_DB_PATH"] = os.path.join(tmp.name, "shop.db")
     from gshop import runtime
 
     check("gshop.runtime.VERSION 与文件一致", runtime.VERSION == raw, runtime.VERSION)

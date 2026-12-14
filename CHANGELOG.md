@@ -1,5 +1,42 @@
 # CHANGELOG — G Shop Bot
 
+## v2.8.2 · 2026-12-15
+
+> 纯运行维护，业务逻辑一行未改。`.env` 与桌面面板配置无需迁移，直接替换代码重启即可。
+
+### 健康检查：从「文件存在」升级为「心跳新鲜」
+
+- 新增 `gshop/healthcheck.py`（零依赖，只 import `os` / `stat` / `time`）。判定条件是四道同时成立：
+  常规文件、`st_size > 0`、mtime 距今不超过 `MAX_HEARTBEAT_AGE = 3 × HEARTBEAT_INTERVAL = 90` 秒、mtime 不落在未来。
+- 旧版 `Dockerfile` 的 `HEALTHCHECK` 只判断路径是否存在。进程死锁、事件循环卡死但未退出时容器依旧 healthy，
+  健康检查形同虚设；现在这类僵死会在 90 秒内被判死并由编排系统重启。
+- `Dockerfile` 的探测命令改为 `python -m gshop.healthcheck`。
+- 启动顺序：初始化完成前写入空文件（`st_size = 0` → 判不健康），`post_init` 里心跳立即写一次再进入 30 秒轮询，
+  正常退出时 `finally` 清空。持久卷上残留的上个进程心跳不会再让新容器一启动就显示 ready。
+
+### 优雅停机：时序修正与任务收尾
+
+- **`drain()` 从 `post_shutdown` 移到新增的 `post_stop`。** PTB 的生命周期是
+  `post_init → 轮询 → stop → post_stop → shutdown(关闭 Client) → post_shutdown`。
+  旧版在 `post_shutdown` 里等待广播与通知发完，此时 Client 已经关闭，那些请求一条也发不出去。
+  现在等待发生在 Client 仍然存活的 `post_stop`，`post_shutdown` 只保留 `service.aclose()` 释放 httpx 连接池，
+  并复用 `post_stop` 以保证「轮询未能启动」的中断路径同样执行清理。
+- **`tasks.drain()` 重写。** 旧版对任务集合拍一次快照、超时只打一条 warning 就返回，进程带着半截广播退出。
+  新版按统一 deadline 循环等待，等待期间新派生的任务计入其中；超时后先 `cancel()` 未完成任务再 `gather()` 收尾。
+- **常驻任务接受 `stop: asyncio.Event`。** 六条协程（充值轮询 / 链上监听 / 抢单时效 / 日报 / 备份 / 心跳）改用
+  `_wait_for_stop()` 等待下一轮，停机信号只打断间隔等待，正在处理的一轮正常跑完。
+  旧版 `while True: await asyncio.sleep(60)` 在收到 SIGTERM 后要等满一个周期才进下一轮，
+  而容器 `stop` 默认 10 秒即 SIGKILL，优雅停机实际不生效。
+
+### 其他
+
+- `LOG_DIR` 环境变量生效（此前文档有、代码里写死 `logs`）。
+- 修复接单员汇率页面引用了带叉钻石图标的问题（`TG_X_DIAMOND` → `TG_DIAMOND`，`richtext.py` 中两者的语义不同）。
+- 离线测试改用临时数据库与备份目录，不再污染工作区；新增心跳时效边界（90 秒临界、未来时间戳、空文件）、
+  停机唤醒、派生任务等待与超时取消共 18 项断言。
+- 全套回归实测：`python -m pytest` 11 个套件全部通过，8142 项断言 0 失败
+  （7231 + 199 + 173 + 183 + 75 + 85 + 61 + 56 + 15 + 51 + 13）。
+
 ## 仓库整理（未发版）
 
 > 纯结构整治，不改任何业务逻辑。全部改动通过原有 12 套脚本回归（8134 断言全绿）。

@@ -53,13 +53,17 @@ def pending_count() -> int:
 
 
 async def drain(timeout: float = 10.0) -> None:
-    """等待当前在跑的后台任务结束（超时放弃），退出前调用。"""
-    if not _PENDING:
-        return
-    tasks = list(_PENDING)
-    try:
-        await asyncio.wait_for(
-            asyncio.gather(*tasks, return_exceptions=True), timeout=timeout
-        )
-    except asyncio.TimeoutError:
-        logger.warning("后台任务 drain 超时，仍有 %d 个未完成", pending_count())
+    """在同一个截止时间内等待后台任务，包括等待期间新派生的广播。"""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while _PENDING:
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            unfinished = [task for task in _PENDING if not task.done()]
+            if unfinished:
+                logger.warning("后台任务 drain 超时，取消 %d 个未完成任务", len(unfinished))
+                for task in unfinished:
+                    task.cancel()
+            await asyncio.gather(*_PENDING, return_exceptions=True)
+            return
+        await asyncio.wait(tuple(_PENDING), timeout=remaining)

@@ -11,13 +11,15 @@ import tempfile
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # 仓库根
 sys.path.insert(0, BASE)
-_TMP = tempfile.mkdtemp(prefix="covdeep_")
+_TEST_DIR = tempfile.TemporaryDirectory(prefix="covdeep_")
+_TMP = _TEST_DIR.name
 os.environ["BOT_TOKEN"] = "test:token"
 os.environ["ADMIN_ID"] = "100000000"
 os.environ["SHOP_DB_PATH"] = os.path.join(_TMP, "deep.db")
 os.environ["OKPAY_ID"] = ""
 os.environ["OKPAY_TOKEN"] = ""
 os.environ["DATA_DIR"] = _TMP
+os.environ["LOG_DIR"] = os.path.join(_TMP, "logs")
 
 PASS = 0
 FAIL = 0
@@ -208,10 +210,12 @@ class FakeCtx:
 
 
 
-from gshop import handlers_callback, handlers_message  # noqa: E402
+from gshop import handlers_callback, handlers_message, jobs, tasks  # noqa: E402
 from gshop.runtime import db, grab, service, stock, supply  # noqa: E402
 from gshop.ui import h, kb, order_status_text, product_status_text, summarize_message  # noqa: E402
 
+# 回调与复用本模块的 deep2、deep3 也会触发备份。
+jobs.BACKUP_DIR = os.path.join(_TMP, "backups")
 BOT = FakeBot()
 service.set_bot(BOT)
 grab.set_bot(BOT)
@@ -805,9 +809,8 @@ def test_singleton_and_health():
 
 def test_jobs_and_kkpay():
     print("\n=== jobs / kkpay ===")
-    from gshop import jobs, kkpay
+    from gshop import kkpay
     check("build_daily_report 出字符串", isinstance(jobs.build_daily_report(), str))
-    jobs.BACKUP_DIR = os.path.join(_TMP, "bk")
     bp = jobs.do_backup()
     check("备份文件已生成", os.path.isfile(bp))
     jobs._remove_quietly(os.path.join(_TMP, "not-exist-file"))
@@ -1101,6 +1104,9 @@ if __name__ == "__main__":
     test_jobs_and_kkpay()
     test_command_handlers()
     test_main_module()
+    # 供需发布会异步派生模拟广播。退出前真正等到发送完成。
+    run(tasks.drain())
+    LOOP.close()
     print()
     print("=" * 50)
     print("PASS", PASS, " FAIL", FAIL)

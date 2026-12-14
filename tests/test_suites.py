@@ -11,14 +11,15 @@ INTERNALERROR（SystemExit 被当成收集期异常）。
 import 那些脚本。
 
 单独跑某一套：
-    pytest test_suites.py -k test_cov_deep3
+    python -m pytest -k test_cov_deep3
 全部跑：
-    pytest test_suites.py
+    python -m pytest
 """
 
 import os
 import subprocess
 import sys
+import tempfile
 
 import pytest
 
@@ -44,15 +45,25 @@ SUITES = [
 @pytest.mark.parametrize("script", SUITES)
 def test_suite(script):
     path = os.path.join(BASE, script)
-    if not os.path.exists(path):
-        pytest.skip(f"{script} 不存在")
-    proc = subprocess.run(
-        [sys.executable, path],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        timeout=1800,
-    )
+    # 每套脚本的临时库、WAL 和日志随子进程一起清理，连续跑多轮也不会堆积。
+    with tempfile.TemporaryDirectory(prefix="gshop_suite_") as tmp:
+        env = dict(
+            os.environ,
+            TMPDIR=tmp,
+            SHOP_DB_PATH=os.path.join(tmp, "shop.db"),
+            DATA_DIR=tmp,
+            LOG_DIR=tmp,
+            HEALTH_FILE=os.path.join(tmp, "health"),
+        )
+        proc = subprocess.run(
+            [sys.executable, path],
+            cwd=ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=1800,
+        )
     tail = "\n".join((proc.stdout or "").splitlines()[-20:])
     err = "\n".join((proc.stderr or "").splitlines()[-10:])
     assert proc.returncode == 0, f"{script} 退出码 {proc.returncode}\n--- stdout 尾部 ---\n{tail}\n--- stderr 尾部 ---\n{err}"
+    assert "Task was destroyed but it is pending!" not in proc.stderr, f"{script} 退出时还有未完成的后台任务\n{err}"

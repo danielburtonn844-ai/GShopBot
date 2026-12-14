@@ -359,6 +359,7 @@ def test_jobs() -> None:
     import gshop.runtime as rt
     from gshop import jobs
 
+    jobs.BACKUP_DIR = os.path.join(tmp, "backups")
     rt.db.__init__(os.environ["SHOP_DB_PATH"])
     bot = FakeBot()
     rt.service.set_bot(bot)

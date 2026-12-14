@@ -22,6 +22,7 @@ import logging
 import os
 import re
 import sys
+import tempfile
 import traceback
 import types
 
@@ -33,19 +34,15 @@ os.environ["OKPAY_TOKEN"] = ""
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # 仓库根
 sys.path.insert(0, BASE)
 
-# 用一个独立测试数据库——绝不触碰正式 data/shop.db！
-# 历史事故：旧版这里写的是正式库路径，运行自检会 os.remove 删除生产数据。
-TEST_DB = os.path.join(BASE, "data", "shop_test.db")
-for _suffix in ("", "-wal", "-shm"):
-    _p = TEST_DB + _suffix
-    if os.path.exists(_p):
-        os.remove(_p)
-os.environ["SHOP_DB_PATH"] = TEST_DB  # 必须在导入 runtime 之前设置才生效
+# 在导入 runtime 前隔离数据库，退出时连同 WAL 和备份一起清理。
+_TEST_DIR = tempfile.TemporaryDirectory(prefix="gshop_full_")
+os.environ["SHOP_DB_PATH"] = os.path.join(_TEST_DIR.name, "shop.db")
 
 from gshop import (  # noqa: E402
     handlers_callback,
     handlers_command,
     handlers_message,
+    jobs,
     pages_admin,
     pages_grabber,
     pages_stock,
@@ -58,6 +55,8 @@ from gshop.okpay import OkPay, build_base_string, flatten_params, sign_params  #
 from gshop.runtime import db, grab, service, stock  # noqa: E402
 from gshop.shop_service import BUY_FAIL_REASONS  # noqa: E402
 from gshop.ui import audit  # noqa: E402
+
+jobs.BACKUP_DIR = os.path.join(_TEST_DIR.name, "backups")
 
 # ---- main 兼容命名空间：历史用例写作 main.xxx，这里把各模块的页面/处理器聚合进来 ----
 main = types.SimpleNamespace()
@@ -1659,9 +1658,4 @@ async def run():
 
 if __name__ == "__main__":
     ok = asyncio.run(run())
-    # 清理测试库，保持部署目录干净；正式 data/shop.db 全程未被触碰
-    for _suffix in ("", "-wal", "-shm"):
-        _p = TEST_DB + _suffix
-        if os.path.exists(_p):
-            os.remove(_p)
     sys.exit(0 if ok else 1)

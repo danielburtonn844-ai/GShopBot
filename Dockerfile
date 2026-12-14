@@ -24,6 +24,6 @@ RUN mkdir -p /app/data /app/logs /app/backups
 ENV HEALTH_FILE=/app/data/.health
 
 HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
-    CMD ["python", "-c", "import os,sys; sys.exit(0 if os.path.exists(os.getenv('HEALTH_FILE', '/tmp/gshop.health')) else 1)"]
+    CMD ["python", "-m", "gshop.healthcheck"]
 
 CMD ["python", "-u", "main.py"]

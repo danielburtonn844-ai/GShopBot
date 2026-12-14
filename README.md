@@ -4,7 +4,7 @@
 
 **Telegram 自助报单 + 积分商城 + 抢单派单机器人**
 
-版本 `v2.8.1` · Python 3.10+ · SQLite · python-telegram-bot 22.8
+版本 `v2.8.2` · Python 3.10+ · SQLite · python-telegram-bot 22.8
 
 [![CI](https://github.com/danielburtonn844-ai/GShopBot/actions/workflows/ci.yml/badge.svg)](https://github.com/danielburtonn844-ai/GShopBot/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
@@ -20,7 +20,7 @@
 
 ## 这是什么
 
-一个跑在 Telegram 上的完整自助售货 + 派单系统。买家下单，系统把需求匿名派到接单群，接单员抢单回单赚佣金，管理员只管审核提现。
+G Shop Bot 在 Telegram 上提供自助售货和派单服务。普通商品由机器人自动发货。开启派单后，机器人会将报单需求匿名发到接单群，接单员抢单并回单赚取佣金，管理员审核提现并人工打款。
 
 支持 **USDT 四通道充值**（OkPay / KKPay / TRON TRC20 / TON 冷钱包）、**库存池一件一卖**、**匿名派单防偷老板**、**佣金冻结与提现风控**。
 
@@ -32,7 +32,7 @@
 
 - 商品购买：分类、搜索、自动发货、库存/限购/售罄处理
 - 库存池一件一卖：文字 / 图片 / 文件 / 图册四种格式，原子售卖不超卖，发货失败自动回滚退款
-- 报单类订单：下单后自动进派单流程，不占库存
+- 报单类订单不占库存。提交后通知管理员，开启派单并配置接单群后还会自动派到群内
 - USDT 充值四通道
   - OkPay / KKPay 支付平台轮询到账
   - TRON TRC20 冷钱包：无 memo，用 `0.001~0.999` 唯一金额尾数识别订单
@@ -56,7 +56,7 @@
 - **接单管理**：接单员建档发编号、四态管理（在岗/请假/停权/黑名单）、业绩卡、入群状态、一键重发链接
 - **抢单监控**：待抢/进行中/已完单筛选，超时手动释放重派
 - **佣金台账**：冻结中 / 已解冻明细，手动解冻
-- **提现审核**：直接看到「应付 USDT + OK钱包ID」，一键打款记 txid / 拒绝自动退回
+- **提现审核**时，管理员按显示的 USDT 金额和收款 ID 在 OK 钱包人工打款，再点击「通过（已打款）」并填写或跳过 txid。拒绝申请会自动退回积分
 - **申诉裁定**：支持（自动清冷静期）/ 驳回
 - **抢单设置**：总开关、接单群 ID、佣金比例、冻结小时、回单时限、预警分钟、抢单冷却、冷静期、最大重派、最低提现、积分兑 U 汇率、自动解冻、管理员通报 —— 全部在线改立即生效
 - 商品管理 / 库存池管理 / 订单管理 / 用户管理 / 充值审核
@@ -72,6 +72,7 @@
 | 抢单时效三件套（超时释放重派 / 超时预警 / 佣金解冻） | 60 秒 |
 | 经营日报 | 08:05（可调 0~23 点） |
 | 自动备份（保留最近 7 份） | 04:30 |
+| 事件循环心跳 | 30 秒 |
 
 ---
 
@@ -87,10 +88,10 @@ SQLite 3
 ### 2. 安装
 
 ```bash
-git clone <your-repo-url>
-cd report-bot
+git clone https://github.com/danielburtonn844-ai/GShopBot.git
+cd GShopBot
 python3 -m venv venv
-venv/bin/pip install --require-hashes -r requirements.lock   # 依赖唯一来源
+venv/bin/pip install --require-hashes -r requirements.lock   # 运行时依赖
 ```
 
 ### 3. 配置
@@ -107,12 +108,15 @@ vim .env
 | `OKPAY_ID` / `OKPAY_TOKEN` | OkPay 商户号与密钥，不用可留空 |
 | `KKPAY_ID` / `KKPAY_TOKEN` | KKPay 商户号与密钥，不用可留空 |
 | `SHOP_DB_PATH` | 可选，自定义数据库路径，默认 `data/shop.db` |
+| `LOG_DIR` | 可选，自定义日志目录，默认 `logs` |
 
 冷钱包地址、链 API Key、渠道开关、单笔限额 **不在 `.env`**，在管理面板「💳 支付设置」里在线配置，存数据库 `settings` 表。
 
 ### 4. 跑测试
 
 ```bash
+source venv/bin/activate
+python3 -m pip install pytest
 python3 -m pytest                  # 统一入口，11 套件全跑（推荐）
 
 # 或逐个跑（都在 tests/ 下，从仓库根执行）
@@ -126,7 +130,7 @@ python3 tests/test_p2_9_money.py          # Decimal 金额精度，13 项
 python3 tests/test_version_consistency.py # 版本号单一源，15 项
 python3 tests/test_cov_deep.py            # 深度覆盖套件 1，199 项
 python3 tests/test_cov_deep2.py           # 深度覆盖套件 2，173 项
-python3 tests/test_cov_deep3.py           # 深度覆盖套件 3，165 项
+python3 tests/test_cov_deep3.py           # 深度覆盖套件 3，183 项
 python3 tests/bench_concurrency.py        # 并发压测，10 项（多线程真实竞争）
 ```
 
@@ -134,9 +138,9 @@ python3 tests/bench_concurrency.py        # 并发压测，10 项（多线程真
 自执行脚本，直接被 pytest import 会在收集期撞 `SystemExit` 报 `INTERNALERROR`，
 所以统一入口用子进程跑它们、退出码判成败。
 
-全部离线运行（链上 API 走 mock，支付接口走 stub），强制走 `SHOP_DB_PATH` 隔离，不会碰正式库，也不需要联网。
+测试离线运行，使用临时 SQLite 数据库和模拟接口。通过 `python -m pytest` 执行时，每套脚本会使用独立的临时目录，进程结束后自动清理。
 
-覆盖率（当前 **85.2%**，8207 语句 / 2586 分支，CI 门限 85%）：
+以下命令可复现 CI 的覆盖率检查。Python 3.12 本地实测 **85.5%**（8242 语句 / 2608 分支），CI 门限为 85%。
 
 ```bash
 pip install coverage
@@ -173,7 +177,7 @@ pip install --require-hashes -r requirements.lock
 venv/bin/python3 main.py
 ```
 
-首次启动自动建表，生成全新空库。看到启动日志即成功。
+首次启动会自动建表。启动后请在 Telegram 私聊机器人发送 `/start`，确认能收到主菜单。
 
 > ⚠️ 一个 Bot Token 只能跑一个轮询实例，多开会导致 Telegram 报 `Conflict`。
 
@@ -187,8 +191,8 @@ After=network.target
 
 [Service]
 Type=simple
-WorkingDirectory=/path/to/report-bot
-ExecStart=/path/to/report-bot/venv/bin/python3 /path/to/report-bot/main.py
+WorkingDirectory=/path/to/GShopBot
+ExecStart=/path/to/GShopBot/venv/bin/python3 /path/to/GShopBot/main.py
 Restart=always
 RestartSec=3
 
@@ -201,13 +205,19 @@ systemctl daemon-reload
 systemctl enable --now gshopbot
 ```
 
+### 7. 运行状态与停机
+
+Docker 每 30 秒执行一次 `python -m gshop.healthcheck`。容器默认读取 `/app/data/.health`，可以用环境变量 `HEALTH_FILE` 覆盖。文件缺失、为空、修改时间在未来或超过 90 秒未更新时，检查返回失败。启动宽限期为 30 秒，连续 3 次失败后 Docker 标记容器为 `unhealthy`。如需自动重启，请在部署平台单独配置。心跳只反映事件循环是否在运行，Telegram 和支付渠道的连通性需要单独确认。
+
+正常停机时，机器人会唤醒正在等待的定时任务，在 Telegram 客户端关闭前为当前工作及其派生的通知、广播共留出 10 秒，超时后请求取消剩余任务。
+
 ---
 
 ## 抢单派单模块开通
 
 1. **建接单群**：新建一个私密群，把机器人拉进去并设为 **管理员**（必须是管理员，否则收不到群成员变动，退群停权 / 专属链接 / 进群识别全部失效）
-2. **自动识别**：机器人入群即自动识别为接单群并打开派单总开关。若已配置过别的群，管理员会收到「一键换群」按钮
-3. **手动填群 ID**（自动识别失败时）：在群里发一条消息，浏览器访问 `https://api.telegram.org/bot<你的TOKEN>/getUpdates`，找 `"chat":{"id":-100xxxxxxxxxx}`
+2. 机器人入群后，管理员需在通知中核对群名和群 ID，点击「**设为本群**」或「**换到这个群**」。确认后系统会保存群 ID 并打开派单总开关。
+3. 如果没有收到通知，可在「接单管理 → 抢单设置」手动填写**接单群 ID**（负数）并打开**派单总开关**。
 4. **调设置**：管理面板 → 🥷 接单管理 → ⚙️ 抢单设置
 5. **加接单员**：管理面板 → 🥷 接单管理 → 接单员管理，输入对方 TG 数字 ID，系统自动发编号 `#0001` 起，并推三连提示（欢迎卡 + 专属链接卡 + 接单须知）
 
@@ -243,6 +253,7 @@ gshop/
 ├── money.py                Decimal 金额工具（to_dec / q2 / usdt_from_points / fmt_usdt）
 ├── logging_setup.py        结构化 JSON 日志 + request_id 上下文 + log_event
 ├── singleton.py            flock 单实例锁 + 心跳文件
+├── healthcheck.py          Docker 心跳时效检查
 ├── version.py              版本号读取（唯一来源：仓库根 VERSION）
 ├── models.py               兼容层：转导出 db 包，所有 `from .models import ...` 照旧
 ├── handlers_callback.py    回调总入口（78 行：建档 → 清状态 → 权限闸门 → 分发）
@@ -270,7 +281,7 @@ gshop/
 data/
 └── shop.db                 数据库（自动生成，已 gitignore）
 
-tests/                      测试与校验（11 套件 + 压测，8134 断言，全部离线不联网）
+tests/                      测试与校验（11 套件 + 压测，共 8152 项离线检查）
 ├── test_suites.py          pytest 统一入口（11 套件子进程执行，退出码判成败）
 ├── test_bot_full.py        业务全链路自检（7231 断言）
 ├── verify_issues.py        缺陷回归（51 断言：佣金竞态 / 链上分页 / 更新订阅 / 金额精度 / 尾数唯一性 / TON 协议 / 补账 / 退款快照 / concurrent_updates 位置）
@@ -282,11 +293,11 @@ tests/                      测试与校验（11 套件 + 压测，8134 断言�
 ├── test_version_consistency.py  版本号单一源（15 断言）
 ├── test_cov_deep.py        深度覆盖套件 1（199 断言：金额 / 日志 / 富文本 / 支付 / 命令）
 ├── test_cov_deep2.py       深度覆盖套件 2（173 断言：供需 / 库存 / 回调 / 页面）
-├── test_cov_deep3.py       深度覆盖套件 3（165 断言：单例 / 任务 / 主模块 / 后台 job）
+├── test_cov_deep3.py       深度覆盖套件 3（183 项，含心跳、启动及停机）
 ├── bench_concurrency.py    并发压测（10 项：多线程抢单 / 并发解冻 / 尾数唯一 / 提现并发 / 吞吐）
 └── sitecustomize.py        子进程覆盖率垫片（仅 COVERAGE_PROCESS_START 生效）
 requirements.lock           运行期依赖哈希锁（9 wheel 全 sha256，唯一依赖来源）
-Dockerfile                  单阶段 slim + 非 root + HEALTHCHECK
+Dockerfile                  单阶段 python:3.12-slim + HEALTHCHECK
 .github/workflows/ci.yml    CI：ruff + mypy + 语法 + 12 套脚本 + 覆盖率门槛 85%（Python 3.10/3.11/3.12）
 pyproject.toml              项目元数据 + ruff + mypy + pytest + coverage 配置
 ```
@@ -307,7 +318,7 @@ pyproject.toml              项目元数据 + ruff + mypy + pytest + coverage �
 | 连接复用 | 每线程一条持久 SQLite 连接，WAL 只设一次；1000 次读写 14 → 249 次/秒 |
 | 媒体感知更新 | `send_or_edit` 按消息当前媒体选择编辑方式，主界面欢迎图切换不丢 |
 | 防偷老板 | 匿名派单卡片不含买家信息，群内只显示接单员编号 |
-| 单实例保护 | `flock` 锁 `data/.lock`，双开不会互抢 update（Telegram 报 409） |
+| 单实例保护 | `flock` 默认锁定 `data/gshop.lock`，防止共享该锁文件的多个实例同时运行 |
 | 迁移安全网 | 启动读 `PRAGMA user_version`，库版本高于程序则拒绝启动并提示 |
 | 依赖锁定 | `requirements.lock` 9 个 wheel 全 sha256，CI 走 `--require-hashes` |
 | 静态检查 | `mypy` 普通模式 0 错误；`--strict` 只卡真缺陷类别，同样 0 条 |
