@@ -8,7 +8,7 @@ v2.8.0 起正式改名 `gshop/`，全部内部导入同步更新，旧包已删�
     version          版本号唯一来源（读仓库根 VERSION）
     runtime          运行时单例：db / service / supply / stock / grab
     models           数据层门面（显式 re-export，无 import *）
-    db/              数据层实现：base 常量与工具、schema dataclass、12 个 mixin
+    db/              数据层实现：base 常量与工具、schema dataclass、13 个 mixin
     ui               键盘构造、HTML 转义、安全发送、输入状态
     richtext         图标与富文本片段
     pages_*          各端页面渲染

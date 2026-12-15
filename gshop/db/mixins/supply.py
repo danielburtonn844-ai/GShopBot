@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+from collections.abc import Iterable
 from typing import Any
 
 from ..schema import (
@@ -45,16 +46,24 @@ class SupplyMixin(ConnAccessMixin):
         category: str | None = None,
         limit: int = 5,
         offset: int = 0,
+        *,
+        user_id: int | None = None,
+        oldest_first: bool = False,
     ) -> list[SupplyPost]:
+        """先按用户、状态与分类筛选，再稳定分页。审核队列优先列出最早提交的帖子。"""
         sql = "SELECT * FROM supply_posts WHERE 1=1"
         params: list[Any] = []
+        if user_id is not None:
+            sql += " AND user_id = ?"
+            params.append(user_id)
         if status:
             sql += " AND status = ?"
             params.append(status)
         if category:
             sql += " AND category = ?"
             params.append(category)
-        sql += " ORDER BY created_at DESC LIMIT ? OFFSET ?"
+        sql += " ORDER BY created_at ASC, id ASC" if oldest_first else " ORDER BY created_at DESC, id DESC"
+        sql += " LIMIT ? OFFSET ?"
         params += [limit, offset]
         conn = self._get_conn()
         try:
@@ -92,6 +101,19 @@ class SupplyMixin(ConnAccessMixin):
             return int(row[0]) if row else 0
         finally:
             conn.close()
+
+    def supply_post_counts_by_user(self, user_ids: Iterable[int]) -> dict[int, int]:
+        """一次取回大厅当前页发布人的累计发帖数，同一发布人只统计一次。"""
+        ids = tuple(dict.fromkeys(user_ids))
+        if not ids:
+            return {}
+        placeholders = ",".join("?" for _ in ids)
+        with self._get_conn() as conn:
+            rows = conn.execute(
+                f"SELECT user_id, COUNT(*) FROM supply_posts WHERE user_id IN ({placeholders}) GROUP BY user_id",
+                ids,
+            )
+            return {row[0]: row[1] for row in rows}
 
     def supply_stats(self, today_prefix: str) -> dict[str, Any]:
         """供需统计：今日/累计的发帖数与积分收入、渠道分布。today_prefix 如 '2026-09-07'。"""

@@ -112,7 +112,7 @@ class UserMixin(ConnAccessMixin):
         conn = self._get_conn()
         try:
             rows = conn.execute(
-                "SELECT * FROM users ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                "SELECT * FROM users ORDER BY created_at DESC, user_id DESC LIMIT ? OFFSET ?",
                 (limit, offset),
             ).fetchall()
             return [User.from_dict(dict(r)) for r in rows]
@@ -120,38 +120,37 @@ class UserMixin(ConnAccessMixin):
             conn.close()
 
     def iter_users(self, batch: int = 500) -> Iterator[list[User]]:
-        """按批遍历全部用户（广播 / 全量提醒用）。
+        """按索引分批遍历用户，先读创建时间为 NULL 的旧记录。"""
+        if batch < 1:
+            raise ValueError("batch must be positive")
 
-        原实现直接 `list_users(limit=10000)`：用户超过 1 万后，第 10001 个之后的
-        用户永远收不到广播，且没有任何报错。改成按 created_at + user_id 稳定
-        分页，保证不漏人，同时每批只占 batch 条内存。
-        """
-        # 游标分页（keyset）：用 (created_at, user_id) 做续传点，不用 OFFSET。
-        # OFFSET n 每次都要扫过前 n 行，全表 10 万人 × 200 批就是 O(n²)，
-        # 广播时数据库 CPU 打满；游标版每批都是索引定位，总代价 O(n)。
-        last_created = ""
+        # 分开处理 NULL 及普通时间，使两个查询都能利用 (created_at, user_id) 索引。
         last_uid = 0
         while True:
-            conn = self._get_conn()
-            try:
+            with self._get_conn() as conn:
                 rows = conn.execute(
-                    "SELECT * FROM users "
-                    "WHERE (COALESCE(created_at, '') > ?) "
-                    "   OR (COALESCE(created_at, '') = ? AND user_id > ?) "
-                    "ORDER BY COALESCE(created_at, '') ASC, user_id ASC LIMIT ?",
-                    (last_created, last_created, last_uid, batch),
+                    "SELECT * FROM users WHERE created_at IS NULL AND user_id > ? ORDER BY user_id LIMIT ?",
+                    (last_uid, batch),
                 ).fetchall()
-            finally:
-                conn.close()
-            if not rows:
+            if rows:
+                last_uid = rows[-1]["user_id"]
+                yield [User.from_dict(dict(row)) for row in rows]
+            if len(rows) < batch:
+                break
+
+        last_created, last_uid = "", 0
+        while True:
+            with self._get_conn() as conn:
+                rows = conn.execute(
+                    "SELECT * FROM users WHERE (created_at, user_id) > (?, ?) "
+                    "ORDER BY created_at, user_id LIMIT ?",
+                    (last_created, last_uid, batch),
+                ).fetchall()
+            if rows:
+                last_created, last_uid = rows[-1]["created_at"], rows[-1]["user_id"]
+                yield [User.from_dict(dict(row)) for row in rows]
+            if len(rows) < batch:
                 return
-            users = [User.from_dict(dict(r)) for r in rows]
-            yield users
-            if len(users) < batch:
-                return
-            last = users[-1]
-            last_created = last.created_at or ""
-            last_uid = last.user_id
 
     # ---------- 商品 ----------
 

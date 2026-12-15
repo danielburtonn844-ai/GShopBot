@@ -9,6 +9,7 @@ import logging
 
 from telegram.ext import ContextTypes
 
+from . import order_list
 from .pages_admin import (
     page_admin_admins,
     page_admin_channels,
@@ -29,6 +30,7 @@ from .pages_admin import (
 from .pages_supply import (
     page_admin_supply,
 )
+from .pagination import parse_page
 from .runtime import db, service
 from .shop_service import GATEWAY_NAMES
 from .ui import audit, h, kb, send_or_edit, ud
@@ -106,8 +108,8 @@ async def _dispatch_admin(
         return True
 
     # ----- 商品管理 -----
-    if data == "a:prod":
-        text, keyboard = page_admin_prod()
+    if data == "a:prod" or data.startswith("a:prod:"):
+        text, keyboard = page_admin_prod(parse_page(data.removeprefix("a:prod:")))
         await send_or_edit(query, text, keyboard)
         return True
 
@@ -140,7 +142,7 @@ async def _dispatch_admin(
                 )
                 return True
             buttons = [[("🚫 未分类", f"a:pcatsel:{pid}:")]]
-            for i, c in enumerate(cats[:11]):
+            for i, c in enumerate(cats[:12]):
                 buttons.append([(f"📂 {c}", f"a:pcatsel:{pid}:{i}")])
             buttons.append([("❌ 取消", f"a:pedit:{pid}")])
             await send_or_edit(query, "✏️ 请选择商品分类：", kb(buttons))
@@ -286,13 +288,8 @@ async def _dispatch_admin(
         return True
 
     # ----- 订单管理 -----
-    if data == "a:order":
-        text, keyboard = page_admin_order("all")
-        await send_or_edit(query, text, keyboard)
-        return True
-
-    if data.startswith("a:of:"):
-        text, keyboard = page_admin_order(data[5:])
+    if data == "a:order" or data.startswith("a:of:"):
+        text, keyboard = page_admin_order(*order_list.parse_callback(data))
         await send_or_edit(query, text, keyboard)
         return True
 
@@ -371,8 +368,8 @@ async def _dispatch_admin(
         return True
 
     # ----- 用户管理 -----
-    if data == "a:user":
-        text, keyboard = page_admin_user()
+    if data == "a:user" or data.startswith("a:user:"):
+        text, keyboard = page_admin_user(parse_page(data[7:]))
         await send_or_edit(query, text, keyboard)
         return True
 
@@ -413,13 +410,11 @@ async def _dispatch_admin(
         await send_or_edit(query, text, keyboard)
         return True
 
-    if data.startswith("a:uo:"):
-        text, keyboard = page_admin_user_orders(int(data[5:]))
-        await send_or_edit(query, text, keyboard)
-        return True
-
-    if data.startswith("a:uph:"):
-        text, keyboard = page_admin_user_points(int(data[6:]))
+    if data.startswith(("a:uo:", "a:uph:")):
+        _, action, rest = data.split(":", 2)
+        target_id, _, page_arg = rest.partition(":")
+        render = page_admin_user_orders if action == "uo" else page_admin_user_points
+        text, keyboard = render(int(target_id), parse_page(page_arg))
         await send_or_edit(query, text, keyboard)
         return True
 

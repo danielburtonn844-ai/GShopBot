@@ -1,7 +1,7 @@
 """数据层包：Database 由各领域 mixin 组合而成。
 
 拆分前是单个 2639 行、102 个方法的 God Class；现在按领域分成
-12 个 mixin，每个 100~500 行。对外接口完全不变：
+13 个 mixin，每个 100~500 行。对外接口完全不变：
 `from gshop.models import Database` 与 `db.get_user(...)` 全部照旧可用。
 
 | mixin | 领域 |
@@ -18,8 +18,9 @@
 | SupplyMixin | 付费供需 |
 | StockMixin | 库存池与到货提醒 |
 | GrabMixin | 抢单派单（接单员/佣金/提现/申诉） |
+| ReportMixin | 跨表只读经营统计 |
 
-分组的唯一依据是「表」，同一张表的所有读写落在同一个 mixin 里，
+业务读写按表分组，跨表统计统一在 ReportMixin 中处理，
 跨表事务仍在 `core.atomic()` 里完成，不跨 mixin 建索引假设。
 
 审计 P2-2：本模块原先用 `from .base import *` / `from .schema import *`
@@ -60,6 +61,7 @@ from .mixins.order import OrderMixin
 from .mixins.point import PointMixin
 from .mixins.product import ProductMixin
 from .mixins.recharge import RechargeMixin
+from .mixins.reports import ReportMixin
 from .mixins.setting import SettingMixin
 from .mixins.stock import StockMixin
 from .mixins.supply import SupplyMixin
@@ -87,7 +89,7 @@ from .schema import (
 
 class Database(
     CoreMixin, UserMixin, ProductMixin, OrderMixin, RechargeMixin, AdminMixin,
-    ChannelMixin, SettingMixin, PointMixin, SupplyMixin, StockMixin, GrabMixin,
+    ChannelMixin, SettingMixin, PointMixin, SupplyMixin, StockMixin, GrabMixin, ReportMixin,
 ):
     """SQLite 持久化门面：所有领域方法由 mixin 提供，自身不再定义业务方法。"""
 

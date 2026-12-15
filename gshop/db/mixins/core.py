@@ -12,6 +12,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import cast
 
 from ..base import LOCAL_TZ
@@ -114,97 +115,76 @@ class CoreMixin(ConnAccessMixin):
     """连接、事务、建表与迁移。"""
 
     def __init__(self, path: str | Path) -> None:
-        self.path = Path(path)
+        self.path = Path(path).resolve()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._init_db()
 
     # ---------- 结构版本与迁移安全网（审计 P2-11） ----------
 
-    def _schema_version(self, conn) -> int:
-        """读当前库的结构版本；没版本表就是 0（全新库或 v2.8.0 之前的老库）。"""
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS schema_version ("
-            " version INTEGER PRIMARY KEY,"
-            " applied_at TEXT DEFAULT '',"
-            " note TEXT DEFAULT '')"
-        )
-        conn.commit()
-        row = conn.execute("SELECT COALESCE(MAX(version), 0) FROM schema_version").fetchone()
-        return int(row[0] or 0)
+    def _schema_version(self, conn: sqlite3.Connection) -> int:
+        """读取库版本，尚未建版本表的数据库按 v0 处理。"""
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_version'"
+        ).fetchone()
+        if not exists:
+            return 0
+        return int(conn.execute("SELECT COALESCE(MAX(version), 0) FROM schema_version").fetchone()[0])
 
     @staticmethod
-    def _record_schema_version(conn, version: int, note: str) -> None:
-        conn.execute(
-            "INSERT OR REPLACE INTO schema_version(version, applied_at, note) VALUES (?, ?, ?)",
-            (version, datetime.now(LOCAL_TZ).isoformat(), note),
-        )
-        conn.commit()
+    def _check_schema_version(current: int) -> None:
+        if current > SCHEMA_VERSION:
+            raise RuntimeError(
+                f"数据库结构版本 v{current} 高于本程序支持的 v{SCHEMA_VERSION}，"
+                "请升级程序或恢复对应版本的备份后重试"
+            )
 
-    def _has_user_data(self, conn) -> bool:
-        """库里是否已有业务数据（只看几张核心表，避免把空库备份成垃圾）。"""
-        for table in ("users", "orders", "products", "recharges"):
-            try:
-                row = conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone()
-            except sqlite3.Error:
-                continue
-            if row:
+    def _has_user_data(self, conn: sqlite3.Connection) -> bool:
+        """检测需要保留的业务数据，包括仅设置或仅建管理员的老库。"""
+        for table in ("users", "orders", "products", "recharges", "admins", "channels", "settings",
+                      "stock_items", "supply_posts", "grabbers", "point_history"):
+            found = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
+            ).fetchone()
+            if found and conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone():
                 return True
         return False
 
     def _backup_before_migration(self, from_version: int, to_version: int) -> str:
-        """迁移前用 sqlite3 backup API 做一份一致性快照（不能 shutil.copy2：WAL 下会漏内容）。
+        """在迁移事务开始前发布通过校验的 SQLite 快照。"""
+        from ...backup import _copy_verified
 
-        返回备份文件路径；备份失败会直接抛错，宁可起不来也不能带着可能损坏的库跑起来。
-        """
-        stamp = datetime.now(LOCAL_TZ).strftime("%Y%m%d-%H%M%S")
-        out_dir = self.path.parent / _BACKUP_DIR_NAME
-        out_dir.mkdir(parents=True, exist_ok=True)
-        dest = out_dir / f"{self.path.stem}.premigrate-v{from_version}to{to_version}-{stamp}.db"
-        src_raw = sqlite3.connect(self.path, timeout=10)
-        try:
-            with sqlite3.connect(dest) as out:
-                src_raw.backup(out)
-        finally:
-            src_raw.close()
-        # 校验快照可用，避免「备份了但打不开」这种假安全
-        with sqlite3.connect(dest) as chk:
-            ok = chk.execute("PRAGMA integrity_check").fetchone()[0]
-        if ok != "ok":
-            raise RuntimeError(f"迁移前备份完整性校验失败：{dest} -> {ok}")
+        stamp = datetime.now(LOCAL_TZ).strftime("%Y%m%d-%H%M%S-%f")
+        directory = self.path.parent / _BACKUP_DIR_NAME
+        directory.mkdir(parents=True, exist_ok=True)
+        dest = directory / f"{self.path.stem}.premigrate-v{from_version}to{to_version}-{stamp}.db"
+        with TemporaryDirectory(dir=directory, prefix=".staging-") as stage:
+            snapshot = Path(stage) / "snapshot.db"
+            _copy_verified(self.path, snapshot)
+            snapshot.replace(dest)
         logger.info("迁移前已备份：%s（v%d -> v%d）", dest, from_version, to_version)
         return str(dest)
 
     def _init_db(self) -> None:
-        """带版本闸门与自动备份的建库/迁移入口。
-
-        流程：
-          1. 读 schema_version（没表时建表，读到 0）；
-          2. 已有业务数据且版本落后 → 先做一致性备份（+ integrity_check）；
-          3. 跑建表与增量迁移；
-          4. 写回 SCHEMA_VERSION。
-        任何一步抛错都不吞：直接冒到 Database() 构造器，进程拒绝启动，绝不带着未知结构跑。
-        """
-        conn = self._get_conn()
-        try:
+        """版本落后的业务库先备份，再在同一事务内建表、迁移、添加索引并记录版本。"""
+        with self._get_conn() as conn:
             current = self._schema_version(conn)
-            if current > SCHEMA_VERSION:
-                raise RuntimeError(
-                    f"数据库结构版本 v{current} 高于本程序支持的 v{SCHEMA_VERSION}，"
-                    "请升级程序或恢复对应版本的备份后重试"
-                )
-            needs_migration = current < SCHEMA_VERSION
-            if needs_migration and self._has_user_data(conn):
+            self._check_schema_version(current)
+            if current < SCHEMA_VERSION and self._has_user_data(conn):
                 self._backup_before_migration(current, SCHEMA_VERSION)
-        finally:
-            conn.close()
-
-        self._apply_schema()
-
-        conn = self._get_conn()
-        try:
-            self._record_schema_version(conn, SCHEMA_VERSION, "full schema + incremental migrations")
-        finally:
-            conn.close()
+            try:
+                # sqlite3.executescript 会先提交已有事务，BEGIN 放在建表脚本头部。
+                self._schema_tables(conn)
+                self._check_schema_version(self._schema_version(conn))
+                self._schema_migrations(conn)
+                self._schema_indexes(conn)
+                conn.execute(
+                    "INSERT OR IGNORE INTO schema_version(version, applied_at, note) VALUES (?, ?, ?)",
+                    (SCHEMA_VERSION, datetime.now(LOCAL_TZ).isoformat(), "full schema + incremental migrations"),
+                )
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
 
     def _get_conn(self) -> sqlite3.Connection:
         """取当前线程的持久连接（首次自动建立）。
@@ -215,7 +195,7 @@ class CoreMixin(ConnAccessMixin):
         写进文件头后所有连接自动生效，每次重设纯属浪费。
         压测证据：1000 次读写在 20 线程下原实现只有 14 次/秒。
         """
-        key = str(self.path.resolve())
+        key = str(self.path)
         pool = getattr(_LOCAL, "pool", None)
         if pool is None:
             pool = {}
@@ -282,57 +262,30 @@ class CoreMixin(ConnAccessMixin):
             finally:
                 own.close()
 
-    def _apply_schema(self) -> None:
-        """
-        Schema entry: tables, indexes, column migrations (audit P2-3).
-
-        The original 378-line function is split in three steps.
-        """
-        conn = self._get_conn()
-        try:
-            self._schema_tables(conn)
-            self._schema_migrations(conn)
-            self._schema_indexes(conn)
-        finally:
-            conn.close()
-
     def _schema_tables(self, conn: sqlite3.Connection) -> None:
-        """CREATE TABLE IF NOT EXISTS for every table."""
-        # 检查 admins 表是否有 added_by 字段
-        cursor = conn.execute("PRAGMA table_info(admins)")
-        columns = [row[1] for row in cursor.fetchall()]
-        if "added_by" not in columns:
-            # 旧表结构，需要重建
-            logger.info("检测到旧数据库结构，重建 admins 表")
-            conn.execute("DROP TABLE IF EXISTS admins")
-            conn.execute("""
-                CREATE TABLE admins (
-                    user_id INTEGER PRIMARY KEY,
-                    name TEXT DEFAULT '',
-                    permissions TEXT DEFAULT '[]',
-                    added_by INTEGER DEFAULT 0,
-                    added_at TEXT DEFAULT ''
-                )
-            """)
-            conn.commit()
-
-        # 检查 channels 表是否存在
-        cursor = conn.execute("PRAGMA table_info(channels)")
-        if not cursor.fetchall():
-            conn.execute("""
-                CREATE TABLE channels (
-                    id TEXT PRIMARY KEY,
-                    chat_id TEXT DEFAULT '',
-                    title TEXT DEFAULT '',
-                    username TEXT DEFAULT '',
-                    added_by INTEGER DEFAULT 0,
-                    added_at TEXT DEFAULT ''
-                )
-            """)
-            conn.commit()
-
-        # 创建其他表
+        """建表与索引在一个写事务内提交。"""
         conn.executescript("""
+            BEGIN IMMEDIATE;
+            CREATE TABLE IF NOT EXISTS schema_version (
+                version INTEGER PRIMARY KEY,
+                applied_at TEXT DEFAULT '',
+                note TEXT DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS admins (
+                user_id INTEGER PRIMARY KEY,
+                name TEXT DEFAULT '',
+                permissions TEXT DEFAULT '[]',
+                added_by INTEGER DEFAULT 0,
+                added_at TEXT DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS channels (
+                id TEXT PRIMARY KEY,
+                chat_id TEXT DEFAULT '',
+                title TEXT DEFAULT '',
+                username TEXT DEFAULT '',
+                added_by INTEGER DEFAULT 0,
+                added_at TEXT DEFAULT ''
+            );
             CREATE TABLE IF NOT EXISTS users (
                 user_id INTEGER PRIMARY KEY,
                 username TEXT DEFAULT '',
@@ -554,24 +507,26 @@ class CoreMixin(ConnAccessMixin):
                 updated_at TEXT DEFAULT ''
             );
         """)
-        conn.commit()
 
     def _schema_indexes(self, conn: sqlite3.Connection) -> None:
         """Hot indexes plus the single-active-commission index."""
         # 迁移（v2.7.0）：佣金流水一单只允许一条活跃记录（审计 N-P0-6）。
         # 老库可能已有重复活跃行，先把多余行降级为 voided（留痕不删数据），
         # 再建部分唯一索引，让「一单只结一次佣」在数据库层成立。
-        conn.execute(
-            "UPDATE grab_commissions SET status = 'voided'"
-            " WHERE order_id <> '' AND status <> 'voided' AND id NOT IN ("
-            " SELECT MIN(id) FROM grab_commissions"
-            " WHERE order_id <> '' AND status <> 'voided' GROUP BY order_id)"
-        )
-        conn.execute(
-            "CREATE UNIQUE INDEX IF NOT EXISTS uniq_gc_order_active"
-            " ON grab_commissions(order_id) WHERE order_id <> '' AND status <> 'voided'"
-        )
-        conn.commit()
+        needs_commission_index = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'uniq_gc_order_active'"
+        ).fetchone() is None
+        if needs_commission_index:
+            conn.execute(
+                "UPDATE grab_commissions SET status = 'voided'"
+                " WHERE order_id <> '' AND status <> 'voided' AND id NOT IN ("
+                " SELECT MIN(id) FROM grab_commissions"
+                " WHERE order_id <> '' AND status <> 'voided' GROUP BY order_id)"
+            )
+            conn.execute(
+                "CREATE UNIQUE INDEX uniq_gc_order_active"
+                " ON grab_commissions(order_id) WHERE order_id <> '' AND status <> 'voided'"
+            )
         # 迁移（v2.7.0）：热索引（审计 P1-9 / N-P1-5）。
         # 管理员订单分页、抢单超时扫描、派单到期预警全部依赖它们。
         conn.execute("CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status, created_at)")
@@ -581,17 +536,49 @@ class CoreMixin(ConnAccessMixin):
         # 用户全量遍历（广播/全量提醒）走 (created_at, user_id) 游标分页，
         # 没有这条索引就是每批一次全表扫描。
         conn.execute("CREATE INDEX IF NOT EXISTS idx_users_created_uid ON users(created_at, user_id)")
-        conn.commit()
+        # 新索引只依赖迁移完成后的列，旧库升级无需重写数据。
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_orders_user_time ON orders(user_id, created_at, id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_orders_user_state_time ON orders(user_id, status, created_at, id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_orders_state_points ON orders(status, points)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_recharge_paid ON recharges(status, paid_at, amount, points)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_stock_status ON stock_items(status)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_products_sort ON products(is_top, created_at, id)")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_products_visible ON products(kind, is_top, created_at, id)"
+            " WHERE status IN ('on', 'sold_out')"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_products_category ON products(kind, category, is_top, created_at, id)"
+            " WHERE status IN ('on', 'sold_out')"
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_supply_user_time ON supply_posts(user_id, created_at, id)")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_done_time ON orders(grab_status, completed_at) WHERE grab_status = 'done'"
+        )
         # idx_recharge_status_chain needs recharges.chain, which only exists
         # after the column migrations, so it is created here.
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_recharge_status_chain"
             " ON recharges(status, chain)"
         )
-        conn.commit()
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_recharge_pending_links ON recharges(id)"
+            " WHERE status = 'pending' AND (chain = '' OR chain IS NULL)"
+        )
 
     def _schema_migrations(self, conn: sqlite3.Connection) -> None:
         """Incremental ALTER TABLE for legacy databases."""
+        # 早期管理员表可能缺少新增字段。ALTER 保留原有管理员和权限数据。
+        admin_columns = {row[1] for row in conn.execute("PRAGMA table_info(admins)")}
+        for name, ddl in (
+            ("name", "ALTER TABLE admins ADD COLUMN name TEXT DEFAULT ''"),
+            ("permissions", "ALTER TABLE admins ADD COLUMN permissions TEXT DEFAULT '[]'"),
+            ("added_by", "ALTER TABLE admins ADD COLUMN added_by INTEGER DEFAULT 0"),
+            ("added_at", "ALTER TABLE admins ADD COLUMN added_at TEXT DEFAULT ''"),
+        ):
+            if name not in admin_columns:
+                conn.execute(ddl)
+
         # 迁移：老库的 recharges 表补 gateway 列（支付渠道，老数据默认 okpay）。
         # CREATE TABLE IF NOT EXISTS 不会给已存在的表加列，必须单独 ALTER。
         cursor = conn.execute("PRAGMA table_info(recharges)")
@@ -599,7 +586,6 @@ class CoreMixin(ConnAccessMixin):
         if rc_columns and "gateway" not in rc_columns:
             logger.info("检测到旧 recharges 表结构，补充 gateway 列")
             conn.execute("ALTER TABLE recharges ADD COLUMN gateway TEXT DEFAULT 'okpay'")
-            conn.commit()
 
         # 迁移：老库的 supply_posts 表补 content_html 列（v2.3.0 富文本，
         # 老数据该列为空串，发送时自动走「转义纯文本」的旧逻辑，完全兼容）。
@@ -608,14 +594,12 @@ class CoreMixin(ConnAccessMixin):
         if sp_columns and "content_html" not in sp_columns:
             logger.info("检测到旧 supply_posts 表结构，补充 content_html 列")
             conn.execute("ALTER TABLE supply_posts ADD COLUMN content_html TEXT DEFAULT ''")
-            conn.commit()
 
         # 迁移：老库 supply_posts 表补 channel_leg 列（v2.6.2 退款快照）。
         # 老数据为 0，退款时自动回退到「按当前价格估算」的旧口径，不会因迁移而多退。
         if sp_columns and "channel_leg" not in sp_columns:
             logger.info("检测到旧 supply_posts 表结构，补充 channel_leg 列")
             conn.execute("ALTER TABLE supply_posts ADD COLUMN channel_leg INTEGER DEFAULT 0")
-            conn.commit()
 
         # 迁移：老库 products 表补 category / delivery_mode 列（v2.4.0 商品分类与库存池，
         # 老数据默认 无分类 + fixed 固定发货，行为与旧版完全一致）。
@@ -624,11 +608,9 @@ class CoreMixin(ConnAccessMixin):
         if pr_columns and "category" not in pr_columns:
             logger.info("检测到旧 products 表结构，补充 category 列")
             conn.execute("ALTER TABLE products ADD COLUMN category TEXT DEFAULT ''")
-            conn.commit()
         if pr_columns and "delivery_mode" not in pr_columns:
             logger.info("检测到旧 products 表结构，补充 delivery_mode 列")
             conn.execute("ALTER TABLE products ADD COLUMN delivery_mode TEXT DEFAULT 'fixed'")
-            conn.commit()
 
         # 迁移：老库 orders 表补 stock_item_id 列（v2.4.0 库存池发货绑定，0=非池商品）。
         cursor = conn.execute("PRAGMA table_info(orders)")
@@ -636,7 +618,6 @@ class CoreMixin(ConnAccessMixin):
         if od_columns and "stock_item_id" not in od_columns:
             logger.info("检测到旧 orders 表结构，补充 stock_item_id 列")
             conn.execute("ALTER TABLE orders ADD COLUMN stock_item_id INTEGER DEFAULT 0")
-            conn.commit()
 
         # 迁移：老库 orders 表补抢单十一列（v2.6.0，老数据全为空/0=非派单订单，行为不变）。
         cursor = conn.execute("PRAGMA table_info(orders)")
@@ -658,12 +639,10 @@ class CoreMixin(ConnAccessMixin):
                 if col not in od_cols:
                     logger.info("检测到旧 orders 表结构，补充 %s 列", col)
                     conn.execute(ddl)
-                    conn.commit()
         # v2.7.0：抢单列确保存在后，才能建「派单到期扫描」索引（审计 P1-9）。
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_orders_grab_deadline ON orders(grab_status, deadline)"
         )
-        conn.commit()
 
         # 迁移：老库 products 表补 commission_pct 列（v2.6.0 抢单佣金比例，-1=跟随全局）。
         cursor = conn.execute("PRAGMA table_info(products)")
@@ -671,7 +650,6 @@ class CoreMixin(ConnAccessMixin):
         if pr_cols and "commission_pct" not in pr_cols:
             logger.info("检测到旧 products 表结构，补充 commission_pct 列")
             conn.execute("ALTER TABLE products ADD COLUMN commission_pct INTEGER DEFAULT -1")
-            conn.commit()
 
         # 迁移：老库 grabbers 表补专属入群链接两列（v2.6.1）。
         cursor = conn.execute("PRAGMA table_info(grabbers)")
@@ -684,7 +662,6 @@ class CoreMixin(ConnAccessMixin):
                 if col not in gb_cols:
                     logger.info("检测到旧 grabbers 表结构，补充 %s 列", col)
                     conn.execute(ddl)
-                    conn.commit()
 
         # 迁移：老库 withdrawals 表补 amount_usdt 列（v2.6.1，提现按汇率自动折算 USDT）。
         cursor = conn.execute("PRAGMA table_info(withdrawals)")
@@ -692,7 +669,6 @@ class CoreMixin(ConnAccessMixin):
         if wd_cols and "amount_usdt" not in wd_cols:
             logger.info("检测到旧 withdrawals 表结构，补充 amount_usdt 列")
             conn.execute("ALTER TABLE withdrawals ADD COLUMN amount_usdt REAL DEFAULT 0")
-            conn.commit()
 
         # 迁移：老库 recharges 表补冷钱包四列（v2.5.0，老数据全部为空串，行为不变）。
         cursor = conn.execute("PRAGMA table_info(recharges)")
@@ -707,7 +683,6 @@ class CoreMixin(ConnAccessMixin):
                 if col not in rc_cols:
                     logger.info("检测到旧 recharges 表结构，补充 %s 列", col)
                     conn.execute(ddl)
-                    conn.commit()
         # 链上交易防重表（txid 主键，天然幂等）
         conn.execute("""
             CREATE TABLE IF NOT EXISTS chain_txids (
@@ -717,6 +692,5 @@ class CoreMixin(ConnAccessMixin):
                 created_at TEXT DEFAULT ''
             )
         """)
-        conn.commit()
 
     # ---------- 用户 ----------

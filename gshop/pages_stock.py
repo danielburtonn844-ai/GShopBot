@@ -9,18 +9,22 @@ from __future__ import annotations
 from telegram import InlineKeyboardMarkup
 
 from .models import STOCK_STATUS, STOCK_TYPES, fmt_time
+from .pagination import page_buttons, parse_page
 from .runtime import db
 from .ui import h, kb
 
 POOL_PAGE_SIZE = 10
+POOL_LIST_SIZE = 15
 
 
-def page_admin_pool() -> tuple[str, InlineKeyboardMarkup]:
+def page_admin_pool(page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
     """库存池总览：所有池模式商品的现货/已售一览。"""
-    products = [p for p in db.list_products(limit=200) if getattr(p, "delivery_mode", "fixed") == "pool"]
     stats = db.stock_pool_stats()
+    last_page = max(0, (stats["pool_products"] - 1) // POOL_LIST_SIZE)
+    page = min(parse_page(page), last_page)
+    products = db.list_products(delivery_mode="pool", limit=POOL_LIST_SIZE, offset=page * POOL_LIST_SIZE)
     lines = [
-        "<b>📦 库存池</b>",
+        f"<b>📦 库存池</b> · 第 {page + 1}/{last_page + 1} 页",
         "<i>一件一卖：文字/图片/文件/图册，付款即发、售完即止</i>",
         "",
         f"🗄 池模式商品：<code>{stats['pool_products']}</code> 个 · 现货 <code>{stats['available']}</code> 件 · 已售 <code>{stats['sold']}</code> 件",
@@ -31,12 +35,18 @@ def page_admin_pool() -> tuple[str, InlineKeyboardMarkup]:
         lines.append("暂无池模式商品")
         lines.append("💡 上架商品时把「发货模式」选为库存池，或在商品编辑页切换")
     else:
-        for p in products[:15]:
-            avail = db.count_stock_items(p.id, "available")
-            sold = db.count_stock_items(p.id, "sold")
+        ids = [p.id for p in products]
+        available = db.stock_counts(ids)
+        sold_counts = db.stock_counts(ids, "sold")
+        for p in products:
+            name = p.name if len(p.name) <= 32 else p.name[:31] + "…"
+            avail = available.get(p.id, 0)
+            sold = sold_counts.get(p.id, 0)
             mark = "🟢" if avail > 0 else "🟡"
-            lines.append(f"{mark} {h(p.name)}：现货 <code>{avail}</code> · 已售 <code>{sold}</code>")
-            buttons.append([(f"📦 {p.name}（{avail}）", f"a:pool:{p.id}")])
+            lines.append(f"{mark} {h(name)}：现货 <code>{avail}</code> · 已售 <code>{sold}</code>")
+            buttons.append([(f"📦 {name}（{avail}）", f"a:pool:{p.id}")])
+    if nav := page_buttons("a:pools", page, page < last_page):
+        buttons.append(nav)
     buttons.append([("⬅️ 返回", "m:admin")])
     return "\n".join(lines), kb(buttons)
 
@@ -48,6 +58,7 @@ def page_admin_pool_prod(pid: str, page: int = 0) -> tuple[str, InlineKeyboardMa
         return "❌ 商品不存在", kb([[("⬅️ 返回", "a:pool")]])
     avail = db.count_stock_items(pid, "available")
     sold = db.count_stock_items(pid, "sold")
+    page = min(parse_page(page), max(0, (avail - 1) // POOL_PAGE_SIZE))
     items = db.list_stock_items(pid, status="available", limit=POOL_PAGE_SIZE, offset=page * POOL_PAGE_SIZE)
 
     lines = [
@@ -65,11 +76,7 @@ def page_admin_pool_prod(pid: str, page: int = 0) -> tuple[str, InlineKeyboardMa
         for it in items:
             lines.append(f"#{it.id} {STOCK_TYPES.get(it.content_type, it.content_type)} · {h(it.summary())}")
             buttons.append([(f"🔍 #{it.id} {it.summary()[:16]}", f"a:stkitem:{it.id}")])
-    nav = []
-    if page > 0:
-        nav.append(("⬅️ 上一页", f"a:poolpg:{pid}:{page - 1}"))
-    if (page + 1) * POOL_PAGE_SIZE < avail:
-        nav.append(("➡️ 下一页", f"a:poolpg:{pid}:{page + 1}"))
+    nav = page_buttons(f"a:poolpg:{pid}", page, (page + 1) * POOL_PAGE_SIZE < avail)
     if nav:
         buttons.append(nav)
     buttons.append([("➕ 补货", f"a:stkadd:{pid}")])

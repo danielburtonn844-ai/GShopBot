@@ -47,6 +47,7 @@ version = {file = ["VERSION"]}
 [tool.coverage.run]
 source = ["gshop", "main"]
 branch = true
+patch = ["subprocess"]
 omit = ["*/tests/*"]
 
 [tool.coverage.report]
@@ -97,17 +98,8 @@ module = [
 ignore_errors = true
 
 # ---------------------------------------------------------------------------
-# pytest（审计 P2-16：测试框架迁到 pytest）
-#
-# 关键点：python_files 只认 test_suites.py。仓库里的 test_*.py 是自执行断言
-# 脚本（顶层 print + sys.exit），pytest 直接 import 会在收集期撞 SystemExit
-# 报 INTERNALERROR。统一入口 test_suites.py 用子进程跑它们，退出码判成败。
-# ---------------------------------------------------------------------------
+# 原生测试自动收集，旧脚本由 tests/conftest.py 排除并交给子进程。
 [tool.pytest.ini_options]
 minversion = "7.0"
-python_files = ["test_suites.py"]
-testpaths = ["."]
-norecursedirs = [".git", ".mypy_cache", ".pytest_cache", ".ruff_cache", "__pycache__", "venv", ".venv", "build", "dist", "logs", "data", "backups"]
+testpaths = ["tests"]
 addopts = "-q"
-
-

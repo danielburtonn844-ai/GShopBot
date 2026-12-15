@@ -59,6 +59,9 @@ CHAIN_GATEWAYS = ("trc20", "ton")    # 走冷钱包链上直转的渠道（v2.5.
 # 用户从交易所提币常常要几十分钟到数小时，2 小时就判 failed 会把真实到账的钱吞掉。
 # 宽限期内继续参与链上匹配；超过宽限期仍未匹配到才置 expired（保留人工补单入口）。
 CHAIN_GRACE_HOURS = 72
+GATEWAY_POLL_BATCH_SIZE = 200
+GATEWAY_POLL_ROUND_SECONDS = 50.0
+GATEWAY_POLL_TIMEOUT = 20.0
 
 # 下单失败原因码 → 给用户看的中文提示
 BUY_FAIL_REASONS = {
@@ -93,6 +96,7 @@ class ShopService:
         self._bot: Any = None
         self._okpay: OkPay | None = None  # 懒加载并复用，避免每次请求新建连接
         self._kkpay: KKPay | None = None
+        self._gateway_poll_after = ""
 
     async def aclose(self) -> None:
         """释放支付客户端的常驻连接池（停机时调用）。
@@ -130,9 +134,10 @@ class ShopService:
             return self._get_kkpay()
         return self._get_okpay()
 
-    def gateway_available(self, gateway: str) -> bool:
+    def gateway_available(self, gateway: str, *, settings: dict[str, Any] | None = None) -> bool:
         """渠道是否可用 = 后台开关打开 + 该渠道所需配置齐全（充值页只展示可用渠道）。"""
-        settings = self.db.get_settings()
+        if settings is None:
+            settings = self.db.get_settings()
         if gateway == "kkpay":
             return bool(settings.get("pay_kkpay_enabled", True)) and bool(self.kkpay_id and self.kkpay_token)
         if gateway == "okpay":
@@ -760,41 +765,44 @@ class ShopService:
         allow_failed=True 时也接受 failed 状态的单——超时被标失败的订单可能其实
         已经付过款（服务停机、支付接口故障期间），必须保留补账途径。
         """
-        recharge = self.db.get_recharge(recharge_id)
-        # v2.7.0：expired（冷钱包超时待核对）也允许补查，与 failed 同等对待
-        ok_states = ("pending", "failed", "expired") if allow_failed else ("pending",)
-        if not recharge or recharge.status not in ok_states:
-            return False
-        if recharge.chain:
-            return False  # 冷钱包单由 check_chain_recharges 链上匹配，不查支付平台
-
         try:
-            client = self._get_gateway(recharge.gateway)
-            data = await client.check_payment(recharge.id)
-            if not OkPay.is_paid(data):
-                return False
-            with self.db.atomic() as conn:
-                fresh = self.db.get_recharge(recharge_id, conn=conn)
-                if not fresh or fresh.status not in ok_states:
-                    return False  # 并发下已被处理，防重复入账
-                fresh.status = "completed"
-                fresh.paid_at = now_iso()
-                self.db.save_recharge(fresh, conn=conn)
-
-                user = self.db.get_user(fresh.user_id, conn=conn)
-                if user:
-                    user.points += fresh.points
-                    user.total_recharge += fresh.amount
-                    user.last_active = now_iso()
-                    self.db.save_user(user, conn=conn)
-                    self.db.add_point_record(
-                        fresh.user_id, fresh.points, user.points,
-                        f"充值 {fresh.amount:g} USDT", ref=fresh.id, conn=conn,
-                    )
-            return True
+            return await self._check_recharge_status(recharge_id, allow_failed)
         except Exception as exc:
             logger.error("检查充值状态失败: %s", exc)
-        return False
+            return False
+
+    async def _check_recharge_status(self, recharge_id: str, allow_failed: bool = False) -> bool:
+        """查询与入账。接口请求或状态不可用时由调用方处理异常。"""
+        recharge = self.db.get_recharge(recharge_id)
+        ok_states = ("pending", "failed", "expired") if allow_failed else ("pending",)
+        if not recharge or recharge.status not in ok_states or recharge.chain:
+            return False
+
+        client = self._get_gateway(recharge.gateway)
+        data = await client.check_payment(recharge.id)
+        if not OkPay.is_paid(data):
+            if data.get("status") not in (0, "0"):
+                raise ValueError("支付平台未返回明确的支付状态")
+            return False
+        with self.db.atomic() as conn:
+            fresh = self.db.get_recharge(recharge_id, conn=conn)
+            if not fresh or fresh.status not in ok_states:
+                return False  # 已在其他流程处理
+            fresh.status = "completed"
+            fresh.paid_at = now_iso()
+            self.db.save_recharge(fresh, conn=conn)
+
+            user = self.db.get_user(fresh.user_id, conn=conn)
+            if user:
+                user.points += fresh.points
+                user.total_recharge += fresh.amount
+                user.last_active = now_iso()
+                self.db.save_user(user, conn=conn)
+                self.db.add_point_record(
+                    fresh.user_id, fresh.points, user.points,
+                    f"充值 {fresh.amount:g} USDT", ref=fresh.id, conn=conn,
+                )
+        return True
 
     def complete_recharge(self, recharge_id: str) -> Recharge | None:
         """手动确认到账（与 check_recharge_status 同一事务口径）。
@@ -944,7 +952,7 @@ class ShopService:
         """
         settings = self.db.get_settings()
         paid: list[Recharge] = []
-        pending = [r for r in self.db.list_pending_recharges() if r.chain in CHAIN_GATEWAYS]
+        pending = self.db.list_pending_chain_recharges()
         if not pending:
             return paid
 
@@ -965,8 +973,7 @@ class ShopService:
                 alive.append(r)
                 continue
             if created < grace_cutoff:
-                r.status = "expired"
-                self.db.save_recharge(r)
+                self.db.end_pending_recharge(r.id, "expired")
                 continue
             alive.append(r)
         pending = alive
@@ -976,7 +983,9 @@ class ShopService:
         oldest_ms = self._oldest_pending_ms(pending) - 10 * 60 * 1000
         overlap_ms = 60 * 1000  # 60 秒重叠窗口，防同秒边界漏单
 
-        if settings.get("pay_tron_enabled") and settings.get("tron_wallet_address"):
+        if settings.get("pay_tron_enabled") and settings.get("tron_wallet_address") and any(
+            r.chain == "trc20" for r in pending
+        ):
             cursor = self._scan_cursor("tron_scan_cursor_ms", oldest_ms)
             scan_from = max(0, min(cursor, oldest_ms) - overlap_ms)
             txs = await fetch_tron_usdt_incoming(
@@ -990,7 +999,9 @@ class ShopService:
                 )
             paid.extend(self._match_tron_txs(pending, txs))
 
-        if settings.get("pay_ton_enabled") and settings.get("ton_wallet_address"):
+        if settings.get("pay_ton_enabled") and settings.get("ton_wallet_address") and any(
+            r.chain == "ton" for r in pending
+        ):
             cursor = self._scan_cursor("ton_scan_cursor_ms", oldest_ms)
             scan_from_s = max(0, min(cursor, oldest_ms) - overlap_ms) // 1000
             txs = await fetch_ton_usdt_incoming(
@@ -1256,50 +1267,41 @@ class ShopService:
     # ---------- 充值自动轮询 ----------
 
     async def check_all_pending_recharges(self, max_age_hours: int = 2) -> list[Recharge]:
-        """轮询所有待支付充值单（支付平台渠道），返回本轮新到账的列表。
-        冷钱包单不在此查支付平台，仅做过期清理；到账匹配由 check_chain_recharges 负责。"""
-        from datetime import datetime, timedelta
-
-        paid_list: list[Recharge] = []
-        pending = self.db.list_pending_recharges()
+        """每轮按单号续查一批平台充值单。已超时且确认未支付的单转为 failed。"""
+        pending = self.db.list_pending_gateway_recharges(self._gateway_poll_after, GATEWAY_POLL_BATCH_SIZE)
+        if not pending and self._gateway_poll_after:
+            self._gateway_poll_after = ""
+            pending = self.db.list_pending_gateway_recharges("", GATEWAY_POLL_BATCH_SIZE)
         cutoff = datetime.now(LOCAL_TZ) - timedelta(hours=max_age_hours)
+        paid_list: list[Recharge] = []
+        deadline = time.monotonic() + GATEWAY_POLL_ROUND_SECONDS
 
-        for r in pending:
+        for recharge in pending:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            self._gateway_poll_after = recharge.id
             try:
-                created = datetime.fromisoformat(r.created_at)
-                if created.tzinfo is None:
-                    created = created.replace(tzinfo=LOCAL_TZ)
-            except Exception:
+                created = datetime.fromisoformat(recharge.created_at)
+            except (TypeError, ValueError):
                 continue
-            if r.chain:
-                # v2.7.0（审计 N-P0-2）：冷钱包单不在这里过期。
-                # 旧实现超过 2 小时就直接 status='failed'，而 check_chain_recharges
-                # 的匹配池只取 status='pending'，于是「用户 3 小时后才从交易所提币到账」
-                # 这类真实场景下链上钱进了冷钱包、订单却已 failed，永远不会入账。
-                # 冷钱包单的过期交给 check_chain_recharges 的 CHAIN_GRACE_HOURS 宽限期处理。
-                continue
-            if created < cutoff:
-                # 过期前必须先查一次账：服务停机 / 支付接口故障 / 队列拥堵期间
-                # 用户可能已经付款，直接标 failed 会让已付款订单永远无法自动补记。
-                try:
-                    if await self.check_recharge_status(r.id):
-                        fresh = self.db.get_recharge(r.id)
-                        if fresh:
-                            paid_list.append(fresh)
-                        continue
-                except Exception as exc:
-                    logger.warning("过期单补查失败 %s：%s", r.id, exc)
-                # 超过 max_age_hours 且确实未支付 → 标记失败，不再轮询
-                r.status = "failed"
-                self.db.save_recharge(r)
-                continue
+            if created.tzinfo is None:
+                created = created.replace(tzinfo=LOCAL_TZ)
             try:
-                if await self.check_recharge_status(r.id):
-                    fresh = self.db.get_recharge(r.id)
+                paid = await asyncio.wait_for(
+                    self._check_recharge_status(recharge.id), min(GATEWAY_POLL_TIMEOUT, remaining),
+                )
+                if paid:
+                    fresh = self.db.get_recharge(recharge.id)
                     if fresh:
                         paid_list.append(fresh)
+                elif created < cutoff:
+                    self.db.end_pending_recharge(recharge.id, "failed")
             except Exception as exc:
-                logger.warning("轮询充值单 %s 失败：%s", r.id, exc)
+                logger.warning("轮询充值单 %s 失败，下轮保留待支付状态：%s", recharge.id, exc)
+        else:
+            if len(pending) < GATEWAY_POLL_BATCH_SIZE:
+                self._gateway_poll_after = ""
         return paid_list
 
     async def notify_admins_urge(self, order: Order, user_id: int) -> None:
@@ -1404,86 +1406,11 @@ class ShopService:
                 logger.info("广播限流，等待 %.1f 秒后重试（%s/3）", wait, attempt + 1)
                 await asyncio.sleep(wait)
 
-    def get_finance_stats(self) -> dict[str, Any]:
-        """获取财务统计。"""
-        conn = self.db._get_conn()
-        try:
-            # 总充值金额
-            row = conn.execute("SELECT SUM(amount) FROM recharges WHERE status = 'completed'").fetchone()
-            total_recharge = row[0] or 0.0
+    def get_dashboard_stats(self) -> dict[str, int | float]:
+        return self.db.shop_stats(datetime.now(LOCAL_TZ).date(), include_totals=False)
 
-            # 总充值积分
-            row = conn.execute("SELECT SUM(points) FROM recharges WHERE status = 'completed'").fetchone()
-            total_points = row[0] or 0
-
-            # 总消费积分
-            row = conn.execute("SELECT SUM(points) FROM orders WHERE status IN ('completed', 'processing', 'pending')").fetchone()
-            total_spent = row[0] or 0
-
-            # 订单统计
-            row = conn.execute("SELECT COUNT(*) FROM orders").fetchone()
-            total_orders = row[0] or 0
-
-            row = conn.execute("SELECT COUNT(*) FROM orders WHERE status = 'pending'").fetchone()
-            pending_orders = row[0] or 0
-
-            row = conn.execute("SELECT COUNT(*) FROM orders WHERE status = 'completed'").fetchone()
-            completed_orders = row[0] or 0
-
-            # 用户统计
-            row = conn.execute("SELECT COUNT(*) FROM users").fetchone()
-            total_users = row[0] or 0
-
-            row = conn.execute("SELECT COUNT(*) FROM users WHERE points > 0").fetchone()
-            active_users = row[0] or 0
-
-            # 商品统计
-            row = conn.execute("SELECT COUNT(*) FROM products").fetchone()
-            total_products = row[0] or 0
-
-            row = conn.execute("SELECT COUNT(*) FROM products WHERE kind = 'product'").fetchone()
-            product_count = row[0] or 0
-
-            row = conn.execute("SELECT COUNT(*) FROM products WHERE kind = 'report'").fetchone()
-            report_count = row[0] or 0
-
-            # 今日统计（与全站时区一致）
-            from datetime import datetime
-            today = datetime.now(LOCAL_TZ).strftime("%Y%m%d")
-            today_date = datetime.now(LOCAL_TZ).strftime("%Y-%m-%d")
-            row = conn.execute("SELECT COUNT(*) FROM orders WHERE id LIKE ?", (f"{today}-%",)).fetchone()
-            today_orders = row[0] or 0
-            row = conn.execute(
-                "SELECT COALESCE(SUM(amount), 0) FROM recharges WHERE status = 'completed' AND paid_at >= ?",
-                (today_date,),
-            ).fetchone()
-            today_recharge = row[0] or 0.0
-            row = conn.execute(
-                "SELECT COUNT(*) FROM users WHERE created_at >= ?",
-                (today_date,),
-            ).fetchone()
-            today_users = row[0] or 0
-
-            return {
-                "total_recharge": total_recharge,
-                "total_points": total_points,
-                "total_spent": total_spent,
-                "total_orders": total_orders,
-                "pending_orders": pending_orders,
-                "completed_orders": completed_orders,
-                "total_users": total_users,
-                "active_users": active_users,
-                "total_products": total_products,
-                "product_count": product_count,
-                "report_count": report_count,
-                "today_orders": today_orders,
-                "today_recharge": today_recharge,
-                "today_users": today_users,
-                # 库存池概览（v2.4.0）：现货件数/已售件数/池模式商品数
-                **self.db.stock_pool_stats(),
-            }
-        finally:
-            conn.close()
+    def get_finance_stats(self) -> dict[str, int | float]:
+        return self.db.shop_stats(datetime.now(LOCAL_TZ).date(), include_totals=True)
 
     async def notify_user_recharge_success(self, recharge: Recharge) -> None:
         if not self._bot:

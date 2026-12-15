@@ -150,13 +150,19 @@ class KKPay:
         """查询某笔充值是否到账（按商户订单号 userOrder 查）。
 
         返回归一化后的 dict，关键字段：
-          status: 1=已支付, 0=未支付/其它（已与 OkPay 口径对齐，is_paid 直接用）
+          status: 1=已支付, 0=明确未支付, None=未知状态
           statusText / statusTextCN / amount / currency / fee / txid / userOrder / payUser
         """
         data = await self._post(EP_CHECK, {"userOrder": unique_id})
         # 状态归一化：官方 checkDeposit 返回 statusText（pending/paid/cancelled/failed），
-        # 映射为 OkPay 的 status（1=已支付），保证上层 is_paid() 零改动
-        data["status"] = PAID_STATUS if str(data.get("statusText", "")).lower() == "paid" else 0
+        # 缺少状态的响应不能用来结束已超时的待支付单。
+        state = str(data.get("statusText", "")).lower()
+        if state == "paid":
+            data["status"] = PAID_STATUS
+        elif state in ("pending", "cancelled", "failed"):
+            data["status"] = 0
+        else:
+            data["status"] = None
         return data
 
     @staticmethod

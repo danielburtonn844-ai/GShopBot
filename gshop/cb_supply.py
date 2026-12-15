@@ -5,10 +5,13 @@
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 
+from telegram import InputFile
 from telegram.ext import ContextTypes
 
+from .backup import download
 from .models import SUPPLY_CHANNELS, now_iso
 from .pages_admin import (
     page_admin_broadcast,
@@ -42,6 +45,7 @@ from .pages_supply import (
     page_supply_preview,
     supply_content_prompt,
 )
+from .pagination import parse_page
 from .runtime import db, service, stock, supply
 from .supply_service import CREATE_FAIL_REASONS
 from .tasks import spawn
@@ -77,8 +81,7 @@ async def _dispatch_supply(
         page, category = 0, ""
         if data.startswith("sup:hall:"):
             parts = data.split(":")
-            if len(parts) > 2 and parts[2].isdigit():
-                page = int(parts[2])
+            page = parse_page(parts[2])
             cats = db.get_settings().get("supply_categories") or []
             if len(parts) > 3 and parts[3].isdigit() and int(parts[3]) < len(cats):
                 category = cats[int(parts[3])]
@@ -86,9 +89,9 @@ async def _dispatch_supply(
         await send_or_edit(query, text, keyboard)
         return True
 
-    if data == "sup:mine":
+    if data == "sup:mine" or data.startswith("sup:mine:"):
         clear_state(context)
-        text, keyboard = page_supply_mine(uid)
+        text, keyboard = page_supply_mine(uid, parse_page(data.removeprefix("sup:mine:")))
         await send_or_edit(query, text, keyboard)
         return True
 
@@ -247,8 +250,8 @@ async def _dispatch_supply(
         return True
 
     # ---------- 供需审核队列与审核动作 ----------
-    if data == "a:sup:rv":
-        text, keyboard = page_admin_supply_review()
+    if data == "a:sup:rv" or data.startswith("a:sup:rv:"):
+        text, keyboard = page_admin_supply_review(parse_page(data.removeprefix("a:sup:rv:")))
         await send_or_edit(query, text, keyboard)
         return True
 
@@ -381,14 +384,14 @@ async def _dispatch_supply(
         return True
 
     # ----- 库存池管理 -----
-    if data == "a:pool":
-        text, keyboard = page_admin_pool()
+    if data == "a:pool" or data.startswith("a:pools:"):
+        text, keyboard = page_admin_pool(parse_page(data.removeprefix("a:pools:")))
         await send_or_edit(query, text, keyboard)
         return True
 
     if data.startswith("a:poolpg:"):
         parts = data.split(":")
-        pid, page = parts[2], int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
+        pid, page = parts[2], parse_page(parts[3]) if len(parts) > 3 else 0
         text, keyboard = page_admin_pool_prod(pid, page)
         await send_or_edit(query, text, keyboard)
         return True
@@ -482,7 +485,7 @@ async def _dispatch_supply(
         await send_or_edit(query, text, keyboard)
         return True
     if data == "a:fin":
-        text, keyboard = page_admin_finance()
+        text, keyboard = await asyncio.to_thread(page_admin_finance)
         await send_or_edit(query, text, keyboard)
         return True
 
@@ -494,11 +497,9 @@ async def _dispatch_supply(
 
     if data == "a:backup":
         try:
-            await query.message.reply_document(
-                document=open(db.path, "rb"),
-                filename=f"shop_backup_{now_iso()[:10]}.db",
-                caption="💾 数据库备份",
-            )
+            async with download(db.path) as snapshot:
+                document = InputFile(snapshot, filename=f"shop_backup_{now_iso()[:10]}.db", read_file_handle=False)
+                await query.message.reply_document(document=document, caption="💾 数据库备份")
             audit(uid, "手动备份", "")
         except Exception as exc:
             await send_or_edit(query, f"❌ 备份失败：{h(exc)}", kb([[("⬅️ 返回", "m:admin")]]))

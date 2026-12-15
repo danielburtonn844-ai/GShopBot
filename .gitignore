@@ -31,3 +31,7 @@ env/
 .vscode/
 .DS_Store
 Thumbs.db
+
+.coverage
+.coverage.*
+.ruff_cache/

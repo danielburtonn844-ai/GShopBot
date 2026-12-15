@@ -52,19 +52,21 @@ class RechargeMixin(ConnAccessMixin):
                     memo=excluded.memo
             """, d)
 
-    def list_recharges(self, user_id: int | None = None, status: str | None = None, limit: int = 50) -> list[Recharge]:
+    def list_recharges(
+        self, user_id: int | None = None, status: str | None = None, limit: int = 50, offset: int = 0
+    ) -> list[Recharge]:
         conn = self._get_conn()
         try:
             query = "SELECT * FROM recharges WHERE 1=1"
             params: list[Any] = []
-            if user_id:
+            if user_id is not None:
                 query += " AND user_id = ?"
                 params.append(user_id)
             if status:
                 query += " AND status = ?"
                 params.append(status)
-            query += " ORDER BY created_at DESC LIMIT ?"
-            params.append(limit)
+            query += " ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?"
+            params.extend((limit, offset))
             rows = conn.execute(query, params).fetchall()
             return [Recharge.from_dict(dict(r)) for r in rows]
         finally:
@@ -74,6 +76,33 @@ class RechargeMixin(ConnAccessMixin):
 
     def list_pending_recharges(self, limit: int = 200) -> list[Recharge]:
         return self.list_recharges(status="pending", limit=limit)
+
+    def list_pending_gateway_recharges(self, after_id: str, limit: int) -> list[Recharge]:
+        """按单号续读支付平台待支付单，排除由链上轮询处理的充值。"""
+        with self._get_conn() as conn:
+            rows = conn.execute(
+                "SELECT * FROM recharges WHERE status = 'pending' AND (chain = '' OR chain IS NULL)"
+                " AND id > ? ORDER BY id LIMIT ?",
+                (after_id, limit),
+            ).fetchall()
+        return [Recharge.from_dict(dict(row)) for row in rows]
+
+    def list_pending_chain_recharges(self) -> list[Recharge]:
+        """链上匹配一次取得全部待支付单，避免交易扫描起点越过较早的订单。"""
+        with self._get_conn() as conn:
+            rows = conn.execute(
+                "SELECT * FROM recharges WHERE status = 'pending' AND chain IN ('trc20', 'ton')"
+                " ORDER BY created_at DESC, id DESC",
+            ).fetchall()
+        return [Recharge.from_dict(dict(row)) for row in rows]
+
+    def end_pending_recharge(self, recharge_id: str, status: str) -> None:
+        """结束仍待支付的订单，保留检查过程中已写入的状态及其他字段。"""
+        with self._maybe_conn(None) as conn:
+            conn.execute(
+                "UPDATE recharges SET status = ? WHERE id = ? AND status = 'pending'",
+                (status, recharge_id),
+            )
 
     # ---------- v2.8.1 补单入口（审计 N-P0-2） ----------
 

@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import logging
 import sqlite3
-from typing import Any
+from typing import Any, NamedTuple
 
 from ..base import (
     now_iso,
@@ -47,6 +47,16 @@ ORDER_COLUMNS = frozenset({
     "grabber_id", "grabber_name", "commission", "grab_at", "deadline",
     "dispatch_chat", "dispatch_msg", "dispatch_count", "last_dispatch_at", "warn_sent",
 })
+
+
+class OrderSummary(NamedTuple):
+    """列表用的只读摘要，不加载备注、回单正文及派单详情。"""
+
+    id: str
+    product_name: str
+    username: str
+    status: str
+    stock_item_id: int
 
 
 class OrderMixin(ConnAccessMixin):
@@ -163,12 +173,43 @@ class OrderMixin(ConnAccessMixin):
         created_after: str | None = None,
         created_before: str | None = None,
     ) -> list[Order]:
-        """订单列表：筛选条件全部下推到 SQL，配真分页（管理端不再「先取 200 条再 Python 过滤」）。"""
+        """保留原有完整订单接口，供需要详情或修改订单的调用方使用。"""
+        rows = self._order_rows(
+            user_id, status, limit, offset, grab_status=grab_status,
+            created_after=created_after, created_before=created_before,
+        )
+        return [Order.from_dict(dict(r)) for r in rows]
+
+    def list_order_summaries(
+        self,
+        *,
+        user_id: int | None = None,
+        status: str | None = None,
+        limit: int = 15,
+        offset: int = 0,
+    ) -> list[OrderSummary]:
+        """与完整订单使用同一套筛选和稳定排序，仅读取列表所需字段。"""
+        rows = self._order_rows(user_id, status, limit, offset, summary=True)
+        return [OrderSummary(*r) for r in rows]
+
+    def _order_rows(
+        self,
+        user_id: int | None,
+        status: str | None,
+        limit: int,
+        offset: int,
+        *,
+        summary: bool = False,
+        grab_status: str | None = None,
+        created_after: str | None = None,
+        created_before: str | None = None,
+    ) -> list[sqlite3.Row]:
         conn = self._get_conn()
         try:
-            query = "SELECT * FROM orders WHERE 1=1"
+            fields = "id, product_name, username, status, stock_item_id" if summary else "*"
+            query = f"SELECT {fields} FROM orders WHERE 1=1"
             params: list[Any] = []
-            if user_id:
+            if user_id is not None:
                 query += " AND user_id = ?"
                 params.append(user_id)
             if status:
@@ -185,8 +226,7 @@ class OrderMixin(ConnAccessMixin):
                 params.append(created_before)
             query += " ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?"
             params.extend([limit, offset])
-            rows = conn.execute(query, params).fetchall()
-            return [Order.from_dict(dict(r)) for r in rows]
+            return conn.execute(query, params).fetchall()
         finally:
             conn.close()
 

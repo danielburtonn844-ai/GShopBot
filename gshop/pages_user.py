@@ -10,18 +10,35 @@ from decimal import Decimal
 
 from telegram import InlineKeyboardMarkup
 
-from .models import PRODUCT_KINDS, STOCK_TYPES, Recharge, fmt_time
+from . import order_list
+from .models import ORDER_STATUS, PRODUCT_KINDS, STOCK_TYPES, Product, Recharge, fmt_time
+from .pagination import page_buttons, paged_items
 from .richtext import TG_DIAMOND, TG_MAIL, TG_STAR
 from .runtime import VERSION, db, service
 from .ui import get_points, h, kb, order_status_text, tags_text
 
+_CATALOG_SIZE = 15
 
-def _stock_line_for(p) -> str:
-    """列表/详情共用的库存文案：池模式实时数池子，固定模式读 stock 字段。"""
-    if getattr(p, "delivery_mode", "fixed") == "pool":
-        n = db.count_stock_items(p.id, "available")
+
+def _stock_line_for(p: Product, stock: dict[str, int]) -> str:
+    if p.delivery_mode == "pool":
+        n = stock.get(p.id, 0)
         return f"仅剩 {n} 件" if n <= 10 else f"现货 {n} 件"
     return "∞" if p.stock == -1 else str(p.stock)
+
+
+def _catalog_rows(
+    items: list[Product], lines: list[str], buttons: list[list[tuple[str, str]]],
+) -> None:
+    """列表与搜索共用当前页库存，长名称仅在预览中缩短。"""
+    stock = db.stock_counts([p.id for p in items if p.delivery_mode == "pool"])
+    for p in items:
+        mark = ("📌 " if p.is_top else "") + ("🟡 " if p.status == "sold_out" else "")
+        name = p.name if len(p.name) <= 24 else p.name[:23] + "…"
+        lines.append(
+            f"{mark}{h(tags_text(p.tags))}{h(name)}  <code>{p.points}</code> 积分  库存 {_stock_line_for(p, stock)}"
+        )
+        buttons.append([(f"{mark}{name}  {p.points}积分", f"d:{p.id}")])
 
 
 def home_photo() -> str:
@@ -30,7 +47,7 @@ def home_photo() -> str:
     所有「回到主界面」的入口都必须带它，否则 send_or_edit 走纯文字分支，
     会把原本的图文消息改成纯文字，欢迎图就此消失。
     """
-    return str(db.get_settings().get("welcome_image", "") or "")
+    return str(db.get_setting("welcome_image", "") or "")
 
 
 def page_root(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
@@ -52,7 +69,8 @@ def page_root(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
         f"{TG_MAIL} <b>供需</b>：花积分发供需，机器人广播/频道同步曝光",
         f"{TG_STAR} <b>充值</b>：USDT 充值换积分，自动到账",
     ]
-    if settings.get("maintenance_mode") and not db.is_admin(user_id):
+    admin = db.is_admin(user_id)
+    if settings.get("maintenance_mode") and not admin:
         lines += ["", "🔧 系统维护中：暂停下单，充值正常"]
 
     buttons = [
@@ -62,40 +80,45 @@ def page_root(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
         [("💳 我的余额", "m:balance"), ("👤 个人中心", "m:profile")],
         [("❓ 使用帮助", "m:help")],
     ]
-    if db.is_admin(user_id):
+    if admin:
         buttons.append([("🔧 管理面板", "m:admin")])
 
     return "\n".join(lines), kb(buttons)
 
 
-def page_list(user_id: int, kind: str, category: str = "") -> tuple[str, InlineKeyboardMarkup]:
-    """商品/报单列表：分类筛选（v2.4.0）+ 搜索入口 + 池模式实时余量。
-
-    售罄条目不再隐藏，而是标注「已售罄」仍可点进详情订阅到货提醒——商城式体验。
-    """
-    items = db.list_products(kind=kind, limit=60, category=category or None)
-    # 列表展示 在售 + 售罄（售罄可订阅到货提醒）；下架/隐藏不展示
-    items = [p for p in items if p.status in ("on", "sold_out")][:30]
+def page_list(user_id: int, kind: str, category: str | int = "", page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
+    """支持分类名或按钮中的分类下标，售罄条目保留到货提醒入口。"""
+    cats = db.get_setting("product_categories", []) or []
+    if isinstance(category, int):
+        category = cats[category] if 0 <= category < len(cats) else ""
+    items, page, has_next = paged_items(
+        lambda limit, offset: db.list_products(
+            kind=kind, category=category or None, visible_only=True, limit=limit, offset=offset,
+        ),
+        page, _CATALOG_SIZE,
+    )
     if kind == "product":
-        title = "🛒 商品列表"
+        route, title = "m:shop", "🛒 商品列表"
         subtitle = "购买后立即自动发货，无需等待"
     else:
-        title = "📝 报单列表"
+        route, title = "m:report", "📝 报单列表"
         subtitle = "购买时需按介绍提交所需信息，管理员人工处理后回单"
 
-    lines = [f"<b>{title}</b>", f"<i>{subtitle}</i>"]
+    lines = [f"<b>{title}</b> · 第 {page + 1} 页", f"<i>{subtitle}</i>"]
     if category:
         lines.append(f"<i>当前分类：{h(category)}</i>")
     lines.append("")
 
+    # 旧按钮仍用分类下标，翻页时追加页码，全部分类的下标留空。
     buttons = []
-    # 分类筛选条（每行 3 个，最多 12 个分类）——只有管理端配置了分类才出现
-    cats = db.get_settings().get("product_categories") or []
+    category_index = ""
     if cats:
-        row = [("📋 全部", f"m:shop:{''}" if kind == "product" else "m:report:")]
-        for i, c in enumerate(cats[:11]):
+        row = [("📋 全部", f"{route}:")]
+        for i, c in enumerate(cats[:12]):
             mark = "✅ " if c == category else ""
-            row.append((f"{mark}{c}", f"m:{'shop' if kind == 'product' else 'report'}:{i}"))
+            if c == category:
+                category_index = str(i)
+            row.append((f"{mark}{c}", f"{route}:{i}"))
             if len(row) == 3:
                 buttons.append(row)
                 row = []
@@ -105,31 +128,30 @@ def page_list(user_id: int, kind: str, category: str = "") -> tuple[str, InlineK
     if not items:
         lines.append("暂无可购买的条目")
     else:
-        for p in items:
-            stock = _stock_line_for(p)
-            tag = tags_text(p.tags)
-            top = "📌 " if p.is_top else ""
-            sold_mark = "🟡 " if p.status == "sold_out" else ""
-            lines.append(f"{top}{sold_mark}{tag}{h(p.name)}  <code>{p.points}</code> 积分  库存 {stock}")
-            btn_label = f"{top}{'🟡 ' if p.status == 'sold_out' else ''}{p.name}  {p.points}积分"
-            buttons.append([(btn_label, f"d:{p.id}")])
-
+        _catalog_rows(items, lines, buttons)
+    if nav := page_buttons(f"{route}:{category_index}", page, has_next):
+        buttons.append(nav)
     buttons.append([("🔍 搜索", f"m:search:{kind}")])
     buttons.append([("🏠 主菜单", "m:root")])
     return "\n".join(lines), kb(buttons)
 
 
-def page_search_results(user_id: int, kind: str, keyword: str) -> tuple[str, InlineKeyboardMarkup]:
-    """商品搜索结果页（v2.4.0）：按名称/介绍/分类模糊匹配在售条目。"""
-    results = db.search_products(keyword, kind=kind, status="on", limit=15)
-    lines = [f"<b>🔍 搜索「{h(keyword)}」</b>（{len(results)} 条结果）", ""]
-    buttons = []
+def page_search_results(
+    user_id: int, kind: str, keyword: str, page: int = 0, search_id: str = "",
+) -> tuple[str, InlineKeyboardMarkup]:
+    """搜索仅展示在售条目，回调只携带本次搜索的短编号。"""
+    results, page, has_next = paged_items(
+        lambda limit, offset: db.search_products(keyword, kind=kind, status="on", limit=limit, offset=offset),
+        page, _CATALOG_SIZE,
+    )
+    lines = [f"<b>🔍 搜索「{h(keyword)}」</b> · 第 {page + 1} 页（本页 {len(results)} 条）", ""]
+    buttons: list[list[tuple[str, str]]] = []
     if not results:
         lines.append("没有找到匹配的条目，换个关键词试试")
     else:
-        for p in results:
-            lines.append(f"{h(p.name)}  <code>{p.points}</code> 积分  库存 {_stock_line_for(p)}")
-            buttons.append([(f"{p.name}  {p.points}积分", f"d:{p.id}")])
+        _catalog_rows(results, lines, buttons)
+    if nav := page_buttons(f"m:found:{kind}:{search_id}", page, has_next):
+        buttons.append(nav)
     buttons.append([("⬅️ 返回列表", "m:shop" if kind == "product" else "m:report")])
     buttons.append([("🏠 主菜单", "m:root")])
     return "\n".join(lines), kb(buttons)
@@ -202,7 +224,8 @@ def page_detail(user_id: int, product_id: str) -> tuple[str, InlineKeyboardMarku
 
 def page_buy_confirm(user_id: int, product_id: str) -> tuple[str, InlineKeyboardMarkup]:
     settings = db.get_settings()
-    if settings.get("maintenance_mode") and not db.is_admin(user_id):
+    admin = db.is_admin(user_id)
+    if settings.get("maintenance_mode") and not admin:
         return "🔧 系统维护中，暂时无法下单（充值不受影响）", kb([[("🏠 主菜单", "m:root")]])
 
     p = db.get_product(product_id)
@@ -308,13 +331,13 @@ def page_recharge_confirm(amount: float) -> tuple[str, InlineKeyboardMarkup]:
 
     # 只展示后台已开启且配置齐全的支付渠道（充值页按钮与 gateway_available 保持一致）
     buttons = []
-    if service.gateway_available("okpay"):
+    if service.gateway_available("okpay", settings=settings):
         buttons.append([("💳 OkPay 支付", f"rcpay:okpay:{amount_text}")])
-    if service.gateway_available("kkpay"):
+    if service.gateway_available("kkpay", settings=settings):
         buttons.append([("💳 KKPay 支付", f"rcpay:kkpay:{amount_text}")])
-    if service.gateway_available("trc20"):
+    if service.gateway_available("trc20", settings=settings):
         buttons.append([("🌐 TRON 链上转账（TRC20）", f"rcpay:trc20:{amount_text}")])
-    if service.gateway_available("ton"):
+    if service.gateway_available("ton", settings=settings):
         buttons.append([("💎 TON 链上转账", f"rcpay:ton:{amount_text}")])
     buttons.append([("⬅️ 返回", "m:recharge")])
     return "\n".join(lines), kb(buttons)
@@ -366,11 +389,14 @@ def page_chain_pay(recharge: Recharge) -> tuple[str, InlineKeyboardMarkup]:
     ])
 
 
-def page_recharge_history(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
-    records = db.list_recharges(user_id=user_id, limit=15)
+def page_recharge_history(user_id: int, page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
+    records, page, has_next = paged_items(
+        lambda limit, offset: db.list_recharges(user_id=user_id, limit=limit, offset=offset),
+        page, 15,
+    )
     lines = [
-        "<b>📜 充值记录</b>",
-        "<i>⏳ 待支付  ✅ 已到账  ❌ 已失效（超时未支付）</i>",
+        f"<b>📜 充值记录</b> · 第 {page + 1} 页",
+        "<i>⏳ 待支付  ✅ 已到账  ❌ 已失效  ⌛ 待核对</i>",
         "",
     ]
     if not records:
@@ -382,31 +408,24 @@ def page_recharge_history(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
             lines.append(
                 f"{mark(r.status, '❓')} <code>{r.id}</code>  {r.amount:g} USDT → {r.points} 积分"
             )
-    return "\n".join(lines), kb([[("💰 去充值", "m:recharge")], [("🏠 主菜单", "m:root")]])
-
-
-def page_orders(user_id: int, flt: str = "all") -> tuple[str, InlineKeyboardMarkup]:
-    orders = db.list_orders(user_id=user_id, limit=100)
-    if flt != "all":
-        orders = [o for o in orders if o.status == flt]
-    orders = orders[:15]
-
-    fname = {"all": "全部", "pending": "待处理", "processing": "处理中",
-             "completed": "已完成", "refunded": "已退款"}.get(flt, "全部")
-    lines = [f"<b>📋 我的订单</b>（{fname}）", ""]
-    buttons = []
-    if not orders:
-        lines.append("暂无订单")
-    else:
-        for o in orders:
-            pool_mark = "📦 " if getattr(o, "stock_item_id", 0) else ""
-            lines.append(f"{order_status_text(o.status)}  {pool_mark}<code>{o.id}</code>  {h(o.product_name)}")
-            buttons.append([(f"📄 {o.id}", f"od:{o.id}")])
-
-    buttons.append([("⏳ 待处理", "m:ofl:pending"), ("🔄 处理中", "m:ofl:processing")])
-    buttons.append([("✅ 已完成", "m:ofl:completed"), ("🔵 全部", "m:ofl:all")])
-    buttons.append([("🏠 主菜单", "m:root")])
+    buttons = [[("💰 去充值", "m:recharge")], [("🏠 主菜单", "m:root")]]
+    if nav := page_buttons("m:rchist", page, has_next):
+        buttons.insert(0, nav)
     return "\n".join(lines), kb(buttons)
+
+
+def page_orders(user_id: int, flt: str = "all", page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
+    """先筛选买家和状态，再多读一条判断下一页，不扫描历史订单计数。"""
+    status = flt if flt in ORDER_STATUS else None
+    orders, page, has_next = paged_items(
+        lambda limit, offset: db.list_order_summaries(user_id=user_id, status=status, limit=limit, offset=offset),
+        page, order_list.PAGE_SIZE,
+    )
+    title = f"<b>📋 我的订单</b>（{ORDER_STATUS.get(flt, '全部')}） · 第 {page + 1} 页"
+    lines, buttons = order_list.order_rows(orders, "od")
+    buttons.extend(order_list.controls("m:ofl", status, page, has_next))
+    buttons.append([("🏠 主菜单", "m:root")])
+    return "\n".join([title, "", *lines]), kb(buttons)
 
 
 def page_order_detail(user_id: int, order_id: str) -> tuple[str, InlineKeyboardMarkup]:

@@ -84,6 +84,21 @@ class StockMixin(ConnAccessMixin):
         finally:
             conn.close()
 
+    def stock_counts(self, product_ids: list[str], status: str = "available") -> dict[str, int]:
+        """批量读取当前页库存，sold 含已交付。无匹配库存的商品不在结果中。"""
+        if not product_ids:
+            return {}
+        placeholders = ", ".join("?" for _ in product_ids)
+        statuses = ("sold", "delivered") if status == "sold" else (status,)
+        status_slots = ", ".join("?" for _ in statuses)
+        with self._get_conn() as conn:
+            rows = conn.execute(
+                "SELECT product_id, COUNT(*) FROM stock_items "
+                f"WHERE status IN ({status_slots}) AND product_id IN ({placeholders}) GROUP BY product_id",
+                (*statuses, *product_ids),
+            )
+            return {row[0]: row[1] for row in rows}
+
     def count_stock_items(self, product_id: str, status: str | None = "available") -> int:
         conn = self._get_conn()
         try:
@@ -201,23 +216,6 @@ class StockMixin(ConnAccessMixin):
             )
             conn.commit()
             return int(cur.rowcount)
-        finally:
-            conn.close()
-
-    def stock_pool_stats(self) -> dict[str, int]:
-        """全站库存池概览（财务页用）：在售件数/已售件数/池模式商品数。"""
-        conn = self._get_conn()
-        try:
-            avail = conn.execute(
-                "SELECT COUNT(*) FROM stock_items WHERE status = 'available'"
-            ).fetchone()[0]
-            sold = conn.execute(
-                "SELECT COUNT(*) FROM stock_items WHERE status IN ('sold', 'delivered')"
-            ).fetchone()[0]
-            pool_products = conn.execute(
-                "SELECT COUNT(*) FROM products WHERE delivery_mode = 'pool'"
-            ).fetchone()[0]
-            return {"available": int(avail), "sold": int(sold), "pool_products": int(pool_products)}
         finally:
             conn.close()
 

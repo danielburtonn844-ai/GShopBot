@@ -244,10 +244,7 @@ def page_grab_withdraw(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
 
 def page_grab_rank(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
     """接单排行：完单榜 + 佣金榜（公示只显示编号，匿名）。"""
-    grabbers = [g for g in db.list_grabbers(limit=200) if g.status != "blacklist"]
-    by_done = sorted(grabbers, key=lambda x: (x.completed_orders, x.total_commission), reverse=True)[:10]
-    by_money = sorted(grabbers, key=lambda x: x.total_commission, reverse=True)[:10]
-
+    by_done, by_money = db.grabber_rankings()
     lines = [
         f"{TG_X_TOP} <b>接单排行榜</b>",
         "",
@@ -260,7 +257,7 @@ def page_grab_rank(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
         for i, g in enumerate(by_done):
             medal = medals[i] if i < 3 else f"<code>{i + 1}.</code>"
             lines.append(
-                f"{medal} {h(g.display())} · 完单 <code>{g.completed_orders}</code> · "
+                f"{medal} #{g.seq:04d} · 完单 <code>{g.completed_orders}</code> · "
                 f"准时率 <code>{g.on_time_rate}%</code>"
             )
     lines += ["", f"{TG_X_MONEY} <b>佣金榜 TOP10</b>"]
@@ -270,7 +267,7 @@ def page_grab_rank(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
         medals = ["🥇", "🥈", "🥉"]
         for i, g in enumerate(by_money):
             medal = medals[i] if i < 3 else f"<code>{i + 1}.</code>"
-            lines.append(f"{medal} {h(g.display())} · 累计 <code>{g.total_commission}</code> 积分")
+            lines.append(f"{medal} #{g.seq:04d} · 累计 <code>{g.total_commission}</code> 积分")
     return "\n".join(lines), kb([[("⬅️ 接单中心", "gb:m")]])
 
 

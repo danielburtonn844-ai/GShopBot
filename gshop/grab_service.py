@@ -1247,8 +1247,7 @@ class GrabService:
         if not (cid.startswith("-") and cid[1:].isdigit()):
             logger.warning("拒绝非法接单群 ID：%r", chat_id)
             return False
-        self.db.set_setting("grab_chat_id", cid)
-        self.db.set_setting("grab_enabled", "1")
+        self.db.update_settings(grab_chat_id=cid, grab_enabled="1")
         return True
 
     # ==================================================================

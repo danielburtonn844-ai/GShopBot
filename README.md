@@ -4,7 +4,7 @@
 
 **Telegram 自助报单 + 积分商城 + 抢单派单机器人**
 
-版本 `v2.8.2` · Python 3.10+ · SQLite · python-telegram-bot 22.8
+版本 `v2.8.3` · Python 3.10+ · SQLite · python-telegram-bot 22.8
 
 [![CI](https://github.com/danielburtonn844-ai/GShopBot/actions/workflows/ci.yml/badge.svg)](https://github.com/danielburtonn844-ai/GShopBot/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
@@ -70,8 +70,8 @@ G Shop Bot 在 Telegram 上提供自助售货和派单服务。普通商品由�
 | 支付平台轮询（OkPay / KKPay） | 60 秒 |
 | 链上轮询（TRON / TON） | 45 秒 |
 | 抢单时效三件套（超时释放重派 / 超时预警 / 佣金解冻） | 60 秒 |
-| 经营日报 | 08:05（可调 0~23 点） |
-| 自动备份（保留最近 7 份） | 04:30 |
+| 经营日报（今日与累计） | 默认 08:05，小时由 `daily_task_hour` 设置 |
+| 自动备份（默认保留最近 7 份） | 04:30，启动时补做最近一次遗漏的备份 |
 | 事件循环心跳 | 30 秒 |
 
 ---
@@ -108,6 +108,8 @@ vim .env
 | `OKPAY_ID` / `OKPAY_TOKEN` | OkPay 商户号与密钥，不用可留空 |
 | `KKPAY_ID` / `KKPAY_TOKEN` | KKPay 商户号与密钥，不用可留空 |
 | `SHOP_DB_PATH` | 可选，自定义数据库路径，默认 `data/shop.db` |
+| `BACKUP_DIR` | 可选，自动备份目录，默认项目下的 `backups` |
+| `BACKUP_KEEP` | 可选，自动备份保留份数，默认 `7` |
 | `LOG_DIR` | 可选，自定义日志目录，默认 `logs` |
 
 冷钱包地址、链 API Key、渠道开关、单笔限额 **不在 `.env`**，在管理面板「💳 支付设置」里在线配置，存数据库 `settings` 表。
@@ -117,7 +119,7 @@ vim .env
 ```bash
 source venv/bin/activate
 python3 -m pip install pytest
-python3 -m pytest                  # 统一入口，11 套件全跑（推荐）
+python3 -m pytest                        # 所有离线回归（推荐）
 
 # 或逐个跑（都在 tests/ 下，从仓库根执行）
 python3 tests/test_bot_full.py            # 业务全链路自检，7231 项
@@ -126,7 +128,7 @@ python3 tests/test_extra.py               # 分支补强，85 项
 python3 tests/test_coverage_boost.py      # 深度覆盖，75 项
 python3 tests/test_p2_fixes.py            # v2.7.1 P2 批次回归，61 项
 python3 tests/test_v281_fixes.py          # v2.8.1 批次回归，56 项
-python3 tests/test_p2_9_money.py          # Decimal 金额精度，13 项
+python3 -m pytest tests/test_p2_9_money.py # Decimal 金额精度，13 项
 python3 tests/test_version_consistency.py # 版本号单一源，15 项
 python3 tests/test_cov_deep.py            # 深度覆盖套件 1，199 项
 python3 tests/test_cov_deep2.py           # 深度覆盖套件 2，173 项
@@ -134,24 +136,19 @@ python3 tests/test_cov_deep3.py           # 深度覆盖套件 3，183 项
 python3 tests/bench_concurrency.py        # 并发压测，10 项（多线程真实竞争）
 ```
 
-`pytest` 入口是 `tests/test_suites.py`：`tests/` 下的 `test_*.py` 都是「顶层 print + `sys.exit`」的
-自执行脚本，直接被 pytest import 会在收集期撞 `SystemExit` 报 `INTERNALERROR`，
-所以统一入口用子进程跑它们、退出码判成败。
+`python -m pytest` 会收集原生用例，并通过 `tests/test_suites.py` 在独立子进程中运行旧脚本。测试使用临时 SQLite 数据库和模拟接口。
 
-测试离线运行，使用临时 SQLite 数据库和模拟接口。通过 `python -m pytest` 执行时，每套脚本会使用独立的临时目录，进程结束后自动清理。
-
-以下命令可复现 CI 的覆盖率检查。Python 3.12 本地实测 **85.5%**（8242 语句 / 2608 分支），CI 门限为 85%。
+以下命令可复现 CI 的覆盖率检查，门限为 85%。
 
 ```bash
-pip install coverage
+pip install 'coverage>=7.10.6'
 coverage erase
-for f in test_bot_full test_extra test_coverage_boost verify_issues \
-         test_p2_fixes test_v281_fixes test_p2_9_money \
-         test_cov_deep test_cov_deep2 test_cov_deep3; do
-  coverage run -a --source=gshop,main "tests/$f.py"
-done
+coverage run -m pytest
+coverage combine
 coverage report --fail-under=85 --skip-covered
 ```
+
+`python3 tests/bench_pages.py` 会生成一份模拟数据库，输出页面和广播用户遍历的中位耗时及 SQL 次数。
 
 静态检查：
 
@@ -205,11 +202,34 @@ systemctl daemon-reload
 systemctl enable --now gshopbot
 ```
 
+使用 Docker 时，给数据库、备份和日志各挂载一个持久卷。
+
+```bash
+docker build -t gshopbot .
+docker run -d --name gshopbot --env-file .env --restart unless-stopped \
+  --stop-timeout 30 --log-driver local \
+  -v gshop-data:/app/data -v gshop-backups:/app/backups -v gshop-logs:/app/logs \
+  gshopbot
+```
+
 ### 7. 运行状态与停机
 
 Docker 每 30 秒执行一次 `python -m gshop.healthcheck`。容器默认读取 `/app/data/.health`，可以用环境变量 `HEALTH_FILE` 覆盖。文件缺失、为空、修改时间在未来或超过 90 秒未更新时，检查返回失败。启动宽限期为 30 秒，连续 3 次失败后 Docker 标记容器为 `unhealthy`。如需自动重启，请在部署平台单独配置。心跳只反映事件循环是否在运行，Telegram 和支付渠道的连通性需要单独确认。
 
 正常停机时，机器人会唤醒正在等待的定时任务，在 Telegram 客户端关闭前为当前工作及其派生的通知、广播共留出 10 秒，超时后请求取消剩余任务。
+
+### 8. 校验备份与恢复
+
+自动备份每天在东八区 04:30 执行。若启动时发现最近一次备份缺失，会补做一次。新快照校验通过后才发布并轮换旧文件，磁盘应能同时容纳保留的快照和一份新快照。结构升级前生成的快照保存在数据库同级的 `backups/`，独立于日常轮换。
+
+下例使用自动备份文件。管理面板下载的手动备份也可用同样的命令。
+
+```bash
+venv/bin/python -m gshop.restore verify backups/shop_20261231_043000_000.db
+venv/bin/python -m gshop.restore restore backups/shop_20261231_043000_000.db data/recovered.db
+```
+
+校验会检查 SQLite 完整性和 GShopBot 的核心表结构。恢复目标必须是全新路径。准备切换时先停止机器人，再把 `SHOP_DB_PATH` 指向校验过的副本，并保留原库用于核对。备份生成后的充值、订单和库存变更需要单独核对。
 
 ---
 
@@ -277,12 +297,13 @@ gshop/
 ├── supply_service.py       供需大厅
 ├── chain_watch.py          TRON / TON 链上只读 API + 地址校验
 ├── okpay.py / kkpay.py     支付渠道
-└── jobs.py                 后台任务（支付轮询 / 链上轮询 / 抢单时效 / 日报 / 备份）
+├── jobs.py                 后台任务（支付轮询 / 链上轮询 / 抢单时效 / 日报 / 备份）
+└── backup.py               SQLite 快照、完整性校验与备份保留
 data/
 └── shop.db                 数据库（自动生成，已 gitignore）
 
-tests/                      测试与校验（11 套件 + 压测，共 8152 项离线检查）
-├── test_suites.py          pytest 统一入口（11 套件子进程执行，退出码判成败）
+tests/                      离线测试与性能基准
+├── test_suites.py          通过 pytest 在子进程运行 10 套旧脚本
 ├── test_bot_full.py        业务全链路自检（7231 断言）
 ├── verify_issues.py        缺陷回归（51 断言：佣金竞态 / 链上分页 / 更新订阅 / 金额精度 / 尾数唯一性 / TON 协议 / 补账 / 退款快照 / concurrent_updates 位置）
 ├── test_extra.py           分支补强（85 断言：UI 降级 / 欢迎图媒体切换 / 供需定价 / 地址校验 / 门面完整性）
@@ -295,10 +316,11 @@ tests/                      测试与校验（11 套件 + 压测，共 8152 项�
 ├── test_cov_deep2.py       深度覆盖套件 2（173 断言：供需 / 库存 / 回调 / 页面）
 ├── test_cov_deep3.py       深度覆盖套件 3（183 项，含心跳、启动及停机）
 ├── bench_concurrency.py    并发压测（10 项：多线程抢单 / 并发解冻 / 尾数唯一 / 提现并发 / 吞吐）
-└── sitecustomize.py        子进程覆盖率垫片（仅 COVERAGE_PROCESS_START 生效）
+├── bench_pages.py          页渲染、设置读取和广播用户遍历基准
+└── conftest.py             原生用例数据库隔离与测试收集配置
 requirements.lock           运行期依赖哈希锁（9 wheel 全 sha256，唯一依赖来源）
 Dockerfile                  单阶段 python:3.12-slim + HEALTHCHECK
-.github/workflows/ci.yml    CI：ruff + mypy + 语法 + 12 套脚本 + 覆盖率门槛 85%（Python 3.10/3.11/3.12）
+.github/workflows/ci.yml    CI 执行静态检查、离线回归和并发压测（Python 3.10/3.11/3.12）
 pyproject.toml              项目元数据 + ruff + mypy + pytest + coverage 配置
 ```
 
@@ -335,7 +357,7 @@ pyproject.toml              项目元数据 + ruff + mypy + pytest + coverage �
 
 2. **高级会员表情**需机器人 owner 账号有 Telegram Premium，否则自动降级为普通 emoji，消息仍能正常发送。
 
-3. **数据备份**：SQLite 为 WAL 模式，用 `sqlite3 .backup` 而非直接 `cp`。
+3. **数据备份**。自动快照保存在 `backups/`，手动快照从管理面板下载。使用 Docker 时可挂载 `/app/backups`，使自动备份在重建容器后仍可读取。若在命令行备份正在运行的数据库，请使用 `sqlite3 .backup` 把已提交的 WAL 数据纳入快照。
 
 4. **首次部署**需在管理面板「💳 支付设置」填入你自己的 TRON / TON 收款地址并打开对应渠道开关。链 API Key 不填则走公共免费额度，量大时申请自有 Key。
 

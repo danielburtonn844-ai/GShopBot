@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import secrets
 from typing import Any
 
 from telegram import Update
@@ -207,7 +208,10 @@ async def _handle_user_states(update: Update, context: ContextTypes.DEFAULT_TYPE
                 reply_markup=kb([[("⬅️ 返回列表", "m:shop" if kind == "product" else "m:report")]]),
             )
             return True
-        t, keyboard = page_search_results(uid, kind, keyword)
+        # 30 个汉字可能超过 Telegram 的 64 字节回调限制。每位用户仅保留最近一次搜索。
+        search_id = secrets.token_hex(6)
+        ud(context)["catalog_search"] = (kind, search_id, keyword)
+        t, keyboard = page_search_results(uid, kind, keyword, search_id=search_id)
         await message.reply_text(t, reply_markup=keyboard, parse_mode="HTML")
         return True
 
@@ -946,9 +950,10 @@ async def _handle_settings_states(update: Update, context: ContextTypes.DEFAULT_
         # 双写：纯文本做摘要/备份，HTML（含加粗/链接/高级会员表情）做前台展示
         plain, rich = rich_from_message(message)
         if photo_id:
-            db.update_settings(welcome_image=photo_id)
             if text:
-                db.update_settings(welcome_text=plain or text, welcome_text_html=rich)
+                db.update_settings(welcome_image=photo_id, welcome_text=plain or text, welcome_text_html=rich)
+            else:
+                db.update_settings(welcome_image=photo_id)
             audit(uid, "设置欢迎图", "")
             await message.reply_text("✅ 欢迎图（及文字）已设置", reply_markup=kb([[("⚙️ 系统设置", "a:set")]]))
         elif text:

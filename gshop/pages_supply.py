@@ -5,18 +5,35 @@ from __future__ import annotations
 from telegram import InlineKeyboardMarkup
 
 from .models import SUPPLY_CHANNELS, SupplyPost, fmt_time
+from .pagination import page_buttons, page_window, parse_page
 from .richtext import strip_html_tags
 from .runtime import db, supply
 from .supply_service import SUPPLY_STATUS_ICON, SUPPLY_STATUS_TEXT
 from .ui import h, kb
 
 SUPPLY_PAGE_SIZE = 5
+SUPPLY_MINE_PAGE_SIZE = 10
 SUPPLY_ADMIN_PAGE_SIZE = 10
 
 
 # ==================================================================
 # 用户端
 # ==================================================================
+
+def _post_window(
+    page: int, size: int, *, status: str | None, user_id: int | None = None, category: str | None = None,
+) -> tuple[list[SupplyPost], int, bool]:
+    """多读一条判断是否还能翻页。旧按钮指向空页时回到第一页。"""
+    page = parse_page(page)
+    rows = db.list_supply_posts(
+        status=status, user_id=user_id, category=category, limit=size + 1, offset=page * size,
+    )
+    if page and not rows:
+        page = 0
+        rows = db.list_supply_posts(status=status, user_id=user_id, category=category, limit=size + 1)
+    posts, has_next = page_window(rows, size)
+    return posts, page, has_next
+
 
 def page_supply_hall(user_id: int, page: int = 0, category: str = "") -> tuple[str, InlineKeyboardMarkup]:
     """供需大厅：时间倒序分页 + 分类筛选。浏览免费。
@@ -34,11 +51,8 @@ def page_supply_hall(user_id: int, page: int = 0, category: str = "") -> tuple[s
             buttons.append([("✍️ 发布供需", "sup:new")])
         buttons.append([("🏠 主菜单", "m:root")])
         return "\n".join(lines), kb(buttons)
-    total = db.count_supply_posts(status="active", category=category or None)
-    posts = db.list_supply_posts(
-        status="active", category=category or None,
-        limit=SUPPLY_PAGE_SIZE, offset=page * SUPPLY_PAGE_SIZE,
-    )
+    posts, page, has_next = _post_window(page, SUPPLY_PAGE_SIZE, status="active", category=category or None)
+    counts = db.supply_post_counts_by_user(p.user_id for p in posts)
     s = db.get_settings()
     cats = s.get("supply_categories") or []
 
@@ -49,7 +63,7 @@ def page_supply_hall(user_id: int, page: int = 0, category: str = "") -> tuple[s
     if not posts:
         lines.append("暂无供需信息，来发第一条吧！")
     for p in posts:
-        nth = db.count_user_supply_posts(p.user_id)  # 截至现在该用户共发了几条
+        nth = counts.get(p.user_id, 0)
         cat = f"【{h(p.category)}】" if p.category else ""
         brief = p.content[:60] + ("…" if len(p.content) > 60 else "")
         photo_mark = "🖼 " if p.photo_file_id else ""
@@ -73,7 +87,7 @@ def page_supply_hall(user_id: int, page: int = 0, category: str = "") -> tuple[s
     nav = []
     if page > 0:
         nav.append(("⬅️ 上一页", f"sup:hall:{page - 1}:{cats.index(category) if category in cats else ''}"))
-    if (page + 1) * SUPPLY_PAGE_SIZE < total:
+    if has_next:
         nav.append(("➡️ 下一页", f"sup:hall:{page + 1}:{cats.index(category) if category in cats else ''}"))
     if nav:
         buttons.append(nav)
@@ -82,10 +96,10 @@ def page_supply_hall(user_id: int, page: int = 0, category: str = "") -> tuple[s
     return "\n".join(lines), kb(buttons)
 
 
-def page_supply_mine(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
-    # 帖子按时间倒序，先取一批再按用户过滤，避免别人刷屏把「我的」挤掉
-    posts = [p for p in db.list_supply_posts(status=None, limit=200) if p.user_id == user_id][:10]
-    lines = ["<b>📜 我的供需</b>", ""]
+def page_supply_mine(user_id: int, page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
+    """展示该用户全部状态的帖子。"""
+    posts, page, has_next = _post_window(page, SUPPLY_MINE_PAGE_SIZE, status=None, user_id=user_id)
+    lines = [f"<b>📜 我的供需</b> · 第 {page + 1} 页", ""]
     if not posts:
         lines.append("你还没有发布过供需")
     for p in posts:
@@ -95,10 +109,12 @@ def page_supply_mine(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
         lines.append(f"{status} {cat}{h(brief)}")
         lines.append(f"    花费 <code>{p.cost}</code> 积分 · {fmt_time(p.created_at)[:16]}")
         lines.append("")
-    return "\n".join(lines), kb([
-        [("✍️ 发布供需", "sup:new")],
-        [("⬅️ 供需大厅", "sup:hall"), ("🏠 主菜单", "m:root")],
-    ])
+    buttons = []
+    if nav := page_buttons("sup:mine", page, has_next):
+        buttons.append(nav)
+    buttons.append([("✍️ 发布供需", "sup:new")])
+    buttons.append([("⬅️ 供需大厅", "sup:hall"), ("🏠 主菜单", "m:root")])
+    return "\n".join(lines), kb(buttons)
 
 
 def page_supply_new(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
@@ -305,12 +321,17 @@ def page_admin_supply_sw() -> tuple[str, InlineKeyboardMarkup]:
     return "\n".join(lines), kb(buttons)
 
 
-def page_admin_supply_review() -> tuple[str, InlineKeyboardMarkup]:
+def page_admin_supply_review(page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
     """人工审核队列：待审核帖子，时间正序（先提交先审）。"""
-    posts = db.list_supply_posts(status="pending_review", limit=50)
-    posts = list(reversed(posts))  # 列表是倒序查的，翻转为先提交先审
+    size = SUPPLY_ADMIN_PAGE_SIZE
+    total = db.count_supply_posts(status="pending_review")
+    pages = max(1, (total + size - 1) // size)
+    page = min(parse_page(page), pages - 1)
+    posts = db.list_supply_posts(
+        status="pending_review", oldest_first=True, limit=size, offset=page * size,
+    ) if total else []
     lines = [
-        f"<b>🕐 供需审核队列</b>（待审 {len(posts)} 条）",
+        f"<b>🕐 供需审核队列</b>（待审 {total} 条） · 第 {page + 1}/{pages} 页",
         "<i>通过 = 立即按渠道分发；拒绝 = 自动全额退款给发布人</i>",
         "",
     ]
@@ -332,6 +353,8 @@ def page_admin_supply_review() -> tuple[str, InlineKeyboardMarkup]:
             (f"❌ 拒绝 {p.id}", f"a:sup:no:{p.id}"),
         ])
         buttons.append([(f"⚙️ 详情 {p.id}", f"a:sup:pd:{p.id}")])
+    if nav := page_buttons("a:sup:rv", page, page + 1 < pages):
+        buttons.append(nav)
     buttons.append([("🎛 开关面板", "a:sup:sw"), ("⬅️ 供需管理", "a:sup")])
     return "\n".join(lines), kb(buttons)
 

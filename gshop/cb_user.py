@@ -9,6 +9,7 @@ import logging
 
 from telegram.ext import ContextTypes
 
+from . import order_list
 from .models import STOCK_TYPES
 from .money import parse_user_amount
 from .pages_admin import (
@@ -30,25 +31,15 @@ from .pages_user import (
     page_recharge_confirm,
     page_recharge_history,
     page_root,
+    page_search_results,
 )
+from .pagination import parse_page
 from .richtext import TG_CHECK
 from .runtime import db, service, stock
 from .shop_service import BUY_FAIL_REASONS, CHAIN_GATEWAYS, GATEWAY_NAMES, PAY_GATEWAYS
 from .ui import h, kb, send_or_edit, ud
 
 logger = logging.getLogger(__name__)
-
-
-def _resolve_product_category(data: str) -> str:
-    """m:shop:{i} / m:report:{i} → 分类名（下标越界/空 = 全部）。"""
-    parts = data.split(":")
-    if len(parts) < 3 or not parts[2]:
-        return ""
-    cats = db.get_settings().get("product_categories") or []
-    idx = parts[2]
-    return cats[int(idx)] if idx.isdigit() and int(idx) < len(cats) else ""
-
-
 
 
 async def _dispatch_user(
@@ -77,13 +68,26 @@ async def _dispatch_user(
             await send_or_edit(query, text, keyboard, photo=home_photo() or None)
         return True
 
-    if data == "m:shop" or data.startswith("m:shop:"):
-        text, keyboard = page_list(uid, "product", _resolve_product_category(data))
+    if data in ("m:shop", "m:report") or data.startswith(("m:shop:", "m:report:")):
+        parts = data.split(":")
+        kind = "product" if parts[1] == "shop" else "report"
+        category = int(parts[2]) if len(parts) > 2 and parts[2].isdecimal() else ""
+        page = parse_page(parts[3]) if len(parts) > 3 else 0
+        text, keyboard = page_list(uid, kind, category, page)
         await send_or_edit(query, text, keyboard)
         return True
 
-    if data == "m:report" or data.startswith("m:report:"):
-        text, keyboard = page_list(uid, "report", _resolve_product_category(data))
+    if data.startswith("m:found:"):
+        parts = data.split(":")
+        kind = "report" if parts[2] == "report" else "product"
+        search = ud(context).get("catalog_search")
+        if len(parts) != 5 or not search or search[:2] != (kind, parts[3]):
+            await send_or_edit(
+                query, "这次搜索已过期，请重新输入关键词。",
+                kb([[("🔍 重新搜索", f"m:search:{kind}")]]),
+            )
+            return True
+        text, keyboard = page_search_results(uid, kind, search[2], parse_page(parts[4]), search[1])
         await send_or_edit(query, text, keyboard)
         return True
 
@@ -103,18 +107,13 @@ async def _dispatch_user(
         await send_or_edit(query, text, keyboard)
         return True
 
-    if data == "m:rchist":
-        text, keyboard = page_recharge_history(uid)
+    if data == "m:rchist" or data.startswith("m:rchist:"):
+        text, keyboard = page_recharge_history(uid, parse_page(data.removeprefix("m:rchist:")))
         await send_or_edit(query, text, keyboard)
         return True
 
-    if data == "m:orders":
-        text, keyboard = page_orders(uid)
-        await send_or_edit(query, text, keyboard)
-        return True
-
-    if data.startswith("m:ofl:"):
-        text, keyboard = page_orders(uid, data[6:])
+    if data == "m:orders" or data.startswith("m:ofl:"):
+        text, keyboard = page_orders(uid, *order_list.parse_callback(data))
         await send_or_edit(query, text, keyboard)
         return True
 

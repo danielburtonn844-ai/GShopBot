@@ -420,7 +420,7 @@ def test_issue6() -> None:
             db.save_recharge(fresh, conn=c)
         return True
 
-    svc.check_recharge_status = fake_check
+    svc._check_recharge_status = fake_check
     asyncio.new_event_loop().run_until_complete(svc.check_all_pending_recharges())
 
     fresh = db.get_recharge("RC_OLD")
@@ -441,7 +441,7 @@ def test_issue6() -> None:
     async def fake_unpaid(rid, allow_failed=False):
         return False
 
-    svc.check_recharge_status = fake_unpaid
+    svc._check_recharge_status = fake_unpaid
     asyncio.new_event_loop().run_until_complete(svc.check_all_pending_recharges())
     check("未付款的过期单仍标 failed", db.get_recharge("RC_OLD2").status == "failed")
 

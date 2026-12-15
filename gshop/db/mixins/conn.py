@@ -1,6 +1,6 @@
-"""连接访问协议：让 12 个 mixin 在静态检查下都能看到 `_get_conn` / `_maybe_conn`。
+"""连接访问协议：让 13 个 mixin 在静态检查下都能看到 `_get_conn` / `_maybe_conn`。
 
-`Database` 由 12 个领域 mixin 组合而成，`_get_conn()` / `_maybe_conn()` 的
+`Database` 由 13 个领域 mixin 组合而成，`_get_conn()` / `_maybe_conn()` 的
 真实实现只在 `CoreMixin` 里。单独对某个 mixin 做类型检查（`mypy
 gshop/db/mixins/user.py`）或按文件分析时，检查器解析不到 `CoreMixin`
 的方法，就会报 `"UserMixin" has no attribute "_get_conn"`——本项目里

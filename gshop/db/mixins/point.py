@@ -40,12 +40,12 @@ class PointMixin(ConnAccessMixin):
                 (user_id, change, balance_after, reason, operator_id, ref, now_iso()),
             )
 
-    def list_point_records(self, user_id: int, limit: int = 20) -> list[PointRecord]:
+    def list_point_records(self, user_id: int, limit: int = 20, offset: int = 0) -> list[PointRecord]:
         conn = self._get_conn()
         try:
             rows = conn.execute(
-                "SELECT * FROM point_history WHERE user_id = ? ORDER BY id DESC LIMIT ?",
-                (user_id, limit),
+                "SELECT * FROM point_history WHERE user_id = ? ORDER BY id DESC LIMIT ? OFFSET ?",
+                (user_id, limit, offset),
             ).fetchall()
             return [PointRecord.from_dict(dict(r)) for r in rows]
         finally:

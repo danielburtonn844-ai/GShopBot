@@ -104,6 +104,15 @@ class GrabMixin(ConnAccessMixin):
         finally:
             conn.close()
 
+    def grabber_rankings(self) -> tuple[list[Grabber], list[Grabber]]:
+        """先排全体接单员，再取各榜前十。并列时按接单员编号排序。"""
+        with self._get_conn() as conn:
+            base = "SELECT * FROM grabbers WHERE status <> 'blacklist' ORDER BY "
+            done = conn.execute(base + "completed_orders DESC, total_commission DESC, seq, user_id LIMIT 10")
+            money = conn.execute(base + "total_commission DESC, seq, user_id LIMIT 10")
+            return ([Grabber.from_dict(dict(row)) for row in done],
+                    [Grabber.from_dict(dict(row)) for row in money])
+
     def count_grabbers(self, status: str = "") -> int:
         conn = self._get_conn()
         try:
@@ -518,8 +527,8 @@ class GrabMixin(ConnAccessMixin):
             grabbed = conn.execute("SELECT COUNT(*) FROM orders WHERE grab_status = 'grabbed'").fetchone()[0]
             today = now_str()[:10]
             done_today = conn.execute(
-                "SELECT COUNT(*) FROM orders WHERE grab_status = 'done' AND substr(completed_at, 1, 10) = ?",
-                (today,),
+                "SELECT COUNT(*) FROM orders WHERE grab_status = 'done' AND completed_at GLOB ?",
+                (today + '*',),
             ).fetchone()[0]
             grabbers = conn.execute("SELECT COUNT(*) FROM grabbers WHERE status = 'active'").fetchone()[0]
             wd_pending = conn.execute("SELECT COUNT(*) FROM withdrawals WHERE status = 'pending'").fetchone()[0]

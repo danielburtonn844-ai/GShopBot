@@ -12,15 +12,16 @@ from __future__ import annotations
 
 from telegram import InlineKeyboardMarkup
 
-from .models import PRODUCT_KINDS, TAGS, fmt_time
+from . import order_list
+from .models import ORDER_STATUS, PRODUCT_KINDS, TAGS, Product, fmt_time
+from .pagination import page_buttons, paged_items, parse_page
 from .runtime import ADMIN_ID, db, service
 from .ui import h, kb, order_status_text, product_status_text, tags_text
 
 
-def _pool_badge(p) -> str:
-    """商品列表/编辑页共用的模式徽标：池模式显示实时件数。"""
-    if getattr(p, "delivery_mode", "fixed") == "pool":
-        return f"📦池 {db.count_stock_items(p.id, 'available')} 件"
+def _pool_badge(p: Product, stock: dict[str, int]) -> str:
+    if p.delivery_mode == "pool":
+        return f"📦池 {stock.get(p.id, 0)} 件"
     return f"库存 {'∞' if p.stock == -1 else p.stock}"
 
 
@@ -33,10 +34,10 @@ def page_admin(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
     if not db.is_admin(user_id):
         return "❌ 无权限", kb([[("🏠 主菜单", "m:root")]])
 
-    pending = db.count_orders(status="pending")
-    processing = db.count_orders(status="processing")
-    stats = service.get_finance_stats()
-    review = db.count_supply_posts(status="pending_review")
+    stats = service.get_dashboard_stats()
+    pending = stats["pending_orders"]
+    processing = stats["processing_orders"]
+    review = stats["review"]
     lines = [
         "<b>🔧 管理面板</b>",
         "<i>全店经营数据一览，点击按钮进入对应管理模块</i>",
@@ -49,8 +50,8 @@ def page_admin(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
     if review:
         lines.append(f"🕐 供需待审核：<code>{review}</code> 条")
     # 抢单模块概览（v2.6.0）：有待抢/进行中/待审事项时高亮提醒
-    gst = db.grab_stats()
-    if db.get_settings().get("grab_enabled"):
+    if db.get_setting("grab_enabled", False):
+        gst = db.grab_stats()
         lines.append(
             f"⚡ 抢单：待抢 <code>{gst['waiting']}</code> · 进行中 <code>{gst['grabbed']}</code>"
             f" · 今日完单 <code>{gst['done_today']}</code>"
@@ -77,10 +78,13 @@ def page_admin(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
 # 商品管理
 # ==================================================================
 
-def page_admin_prod() -> tuple[str, InlineKeyboardMarkup]:
-    products = db.list_products(limit=50)
+def page_admin_prod(page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
+    products, page, has_next = paged_items(
+        lambda limit, offset: db.list_products(limit=limit, offset=offset), page, 15,
+    )
+    stock = db.stock_counts([p.id for p in products if p.delivery_mode == "pool"])
     lines = [
-        "<b>📦 商品管理</b>",
+        f"<b>📦 商品管理</b> · 第 {page + 1} 页",
         "<i>点击商品可编辑价格/库存/限购/分类/发货内容、切换状态与标签；📦池 = 库存池模式</i>",
         "",
     ]
@@ -88,12 +92,15 @@ def page_admin_prod() -> tuple[str, InlineKeyboardMarkup]:
     if not products:
         lines.append("暂无商品，点击下方上架")
     else:
-        for p in products[:15]:
-            cat = f"【{h(p.category)}】" if p.category else ""
+        for p in products:
+            cat = f"【{h(p.category[:12])}】" if p.category else ""
+            name = p.name if len(p.name) <= 18 else p.name[:17] + "…"
             lines.append(
-                f"{product_status_text(p.status)} {cat}{h(p.name)}  <code>{p.points}</code> 积分  {_pool_badge(p)}"
+                f"{product_status_text(p.status)} {cat}{h(name)}  <code>{p.points}</code> 积分  {_pool_badge(p, stock)}"
             )
-            buttons.append([(f"⚙️ {p.name}", f"a:pedit:{p.id}")])
+            buttons.append([(f"⚙️ {name}", f"a:pedit:{p.id}")])
+    if nav := page_buttons("a:prod", page, has_next):
+        buttons.append(nav)
     buttons.append([("➕ 上架商品", "a:padd"), ("📂 商品分类", "a:pcat")])
     buttons.append([("📦 库存池", "a:pool"), ("⬅️ 返回", "m:admin")])
     return "\n".join(lines), kb(buttons)
@@ -182,7 +189,7 @@ def page_admin_pdel_confirm(pid: str) -> tuple[str, InlineKeyboardMarkup]:
 
 def page_admin_pcats() -> tuple[str, InlineKeyboardMarkup]:
     """商品分类管理（v2.4.0）：前台商品/报单列表顶部的筛选条数据源。"""
-    cats = db.get_settings().get("product_categories") or []
+    cats = db.get_setting("product_categories", []) or []
     lines = [
         "<b>📂 商品分类管理</b>",
         "<i>配置后，商品/报单列表顶部出现分类筛选条，上架与编辑时可给商品归类</i>",
@@ -192,9 +199,9 @@ def page_admin_pcats() -> tuple[str, InlineKeyboardMarkup]:
     if not cats:
         lines.append("暂无分类（前台不显示筛选条）")
     else:
-        in_use = {p.category for p in db.list_products(limit=500) if p.category}
+        counts = db.product_category_counts()
         for i, c in enumerate(cats):
-            used = f"（使用中 {sum(1 for p in db.list_products(limit=500) if p.category == c)}）" if c in in_use else ""
+            used = f"（使用中 {counts[c]}）" if c in counts else ""
             lines.append(f"{i + 1}. {h(c)}{used}")
             buttons.append([(f"🗑 删除「{c}」", f"a:pcatdel:{i}")])
     buttons.append([("➕ 添加分类", "a:pcatadd")])
@@ -206,39 +213,20 @@ def page_admin_pcats() -> tuple[str, InlineKeyboardMarkup]:
 # 订单管理
 # ==================================================================
 
-def page_admin_order(filter_status: str = "all") -> tuple[str, InlineKeyboardMarkup]:
-    """订单管理列表（v2.7.0 审计 P1-6）：筛选与计数全部下推 SQL。
-
-    旧实现先 list_orders(limit=200) 再在 Python 里按状态过滤：
-    ① 非 all 状态下「共 N 条」永远是被 LIMIT 200 截断后的数量；
-    ② 超过 200 条的历史订单在筛选里直接消失；
-    ③ 每次打开页面都要把 200 行整表读进内存再丢弃。
-    现在改为 status 下推 SQL + count_orders 精确计数。
-    """
-    status_filter = None if filter_status == "all" else filter_status
-    orders = db.list_orders(status=status_filter, limit=15)
-    fname = {"all": "全部", "pending": "待处理", "processing": "处理中",
-             "completed": "已完成", "refunded": "已退款"}.get(filter_status, "全部")
-    total = db.count_orders(status_filter)
-    lines = [f"<b>📋 订单管理</b>（{fname}，共 {total} 条）", ""]
-    buttons = []
-    if not orders:
-        lines.append("暂无订单")
-    else:
-        for o in orders:
-            pool_mark = "📦 " if getattr(o, "stock_item_id", 0) else ""
-            lines.append(
-                f"{order_status_text(o.status)} {pool_mark}<code>{o.id}</code> {h(o.product_name)} @{h(o.username or '-')}"
-            )
-            buttons.append([(f"📄 {o.id}", f"a:od:{o.id}")])
-        if total > len(orders):
-            lines.append(f"\n<i>仅显示最近 {len(orders)} 条，共 {total} 条</i>")
-
-    buttons.append([("⏳ 待处理", "a:of:pending"), ("🔄 处理中", "a:of:processing")])
-    buttons.append([("✅ 已完成", "a:of:completed"), ("💰 已退款", "a:of:refunded")])
-    buttons.append([("🔵 全部", "a:of:all"), ("🔍 搜索订单", "a:osearch")])
-    buttons.append([("⬅️ 返回", "m:admin")])
-    return "\n".join(lines), kb(buttons)
+def page_admin_order(filter_status: str = "all", page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
+    """保留筛选后的精确计数，旧按钮超出范围时回到最后一页。"""
+    size = order_list.PAGE_SIZE
+    status = filter_status if filter_status in ORDER_STATUS else None
+    total = db.count_orders(status)
+    pages = max(1, (total + size - 1) // size)
+    page = min(parse_page(page), pages - 1)
+    orders = db.list_order_summaries(status=status, limit=size, offset=page * size) if total else []
+    fname = ORDER_STATUS.get(filter_status, "全部")
+    title = f"<b>📋 订单管理</b>（{fname}，共 {total} 条） · 第 {page + 1}/{pages} 页"
+    lines, buttons = order_list.order_rows(orders, "a:od", show_buyer=True)
+    buttons.extend(order_list.controls("a:of", status, page, page + 1 < pages))
+    buttons.append([("🔍 搜索订单", "a:osearch"), ("⬅️ 返回", "m:admin")])
+    return "\n".join([title, "", *lines]), kb(buttons)
 
 
 def page_admin_order_detail(oid: str) -> tuple[str, InlineKeyboardMarkup]:
@@ -322,17 +310,23 @@ def page_admin_refund_confirm(oid: str) -> tuple[str, InlineKeyboardMarkup]:
 # 用户 / 管理员 / 频道
 # ==================================================================
 
-def page_admin_user() -> tuple[str, InlineKeyboardMarkup]:
-    users = db.list_users(limit=50)
-    lines = [f"<b>👤 用户管理</b>（共 {db.count_users()} 人）", ""]
+def page_admin_user(page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
+    size = 15
+    total = db.count_users()
+    pages = max(1, (total + size - 1) // size)
+    page = min(parse_page(page), pages - 1)
+    users = db.list_users(limit=size, offset=page * size) if total else []
+    lines = [f"<b>👤 用户管理</b>（共 {total} 人） · 第 {page + 1}/{pages} 页", ""]
     buttons = []
     if not users:
         lines.append("暂无用户")
     else:
-        for u in users[:15]:
+        for u in users:
             ban = "🚫" if u.is_banned else "👤"
             lines.append(f"{ban} @{h(u.username or str(u.user_id))}  <code>{u.points}</code> 积分")
             buttons.append([(f"⚙️ @{u.username or u.user_id}", f"a:ud:{u.user_id}")])
+    if nav := page_buttons("a:user", page, page + 1 < pages):
+        buttons.append(nav)
     buttons.append([("🔍 搜索用户", "a:usearch")])
     buttons.append([("⬅️ 返回", "m:admin")])
     return "\n".join(lines), kb(buttons)
@@ -343,7 +337,7 @@ def page_admin_user_detail(uid: int) -> tuple[str, InlineKeyboardMarkup]:
     if not u:
         return "❌ 用户不存在", kb([[("⬅️ 返回", "a:user")]])
 
-    order_cnt = len(db.list_orders(user_id=uid, limit=1000))
+    order_cnt = db.count_user_orders(uid)
     lines = [
         "<b>👤 用户详情</b>",
         "",
@@ -367,16 +361,18 @@ def page_admin_user_detail(uid: int) -> tuple[str, InlineKeyboardMarkup]:
     return "\n".join(lines), kb(buttons)
 
 
-def page_admin_user_points(uid: int) -> tuple[str, InlineKeyboardMarkup]:
-    """积分流水页：该用户最近 10 笔积分变动，笔笔可对账。"""
+def page_admin_user_points(uid: int, page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
+    """积分流水按入账顺序倒排，每页 10 笔。"""
     u = db.get_user(uid)
     if not u:
         return "❌ 用户不存在", kb([[("⬅️ 返回", "a:user")]])
 
-    records = db.list_point_records(uid, limit=10)
+    records, page, has_next = paged_items(
+        lambda limit, offset: db.list_point_records(uid, limit=limit, offset=offset), page, 10,
+    )
     name = h(u.username or str(uid))
     lines = [
-        f"<b>📜 积分记录</b> @{name}",
+        f"<b>📜 积分记录</b> @{name} · 第 {page + 1} 页",
         "",
         f"当前积分：<code>{u.points}</code>",
         "",
@@ -391,25 +387,25 @@ def page_admin_user_points(uid: int) -> tuple[str, InlineKeyboardMarkup]:
                 f"<code>{sign}{r.change}</code> → 余 <code>{r.balance_after}</code>  "
                 f"{h(r.reason)}{op}\n<code>{fmt_time(r.created_at)}</code>"
             )
-        lines.append("")
-        lines.append("<i>仅显示最近 10 笔</i>")
-    return "\n".join(lines), kb([[("⬅️ 返回用户", f"a:ud:{uid}")]])
-
-
-def page_admin_user_orders(uid: int) -> tuple[str, InlineKeyboardMarkup]:
-    u = db.get_user(uid)
-    orders = db.list_orders(user_id=uid, limit=15)
-    name = h(u.username or str(uid)) if u else str(uid)
-    lines = [f"<b>📋 用户 @{name} 的订单</b>", ""]
-    buttons = []
-    if not orders:
-        lines.append("暂无订单")
-    else:
-        for o in orders:
-            lines.append(f"{order_status_text(o.status)} <code>{o.id}</code> {h(o.product_name)}")
-            buttons.append([(f"📄 {o.id}", f"a:od:{o.id}")])
-    buttons.append([("⬅️ 返回用户", f"a:ud:{uid}")])
+    buttons = [[("⬅️ 返回用户", f"a:ud:{uid}")]]
+    if nav := page_buttons(f"a:uph:{uid}", page, has_next):
+        buttons.insert(0, nav)
     return "\n".join(lines), kb(buttons)
+
+
+def page_admin_user_orders(uid: int, page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
+    u = db.get_user(uid)
+    orders, page, has_next = paged_items(
+        lambda limit, offset: db.list_order_summaries(user_id=uid, limit=limit, offset=offset),
+        page, order_list.PAGE_SIZE,
+    )
+    name = h(u.username or str(uid)) if u else str(uid)
+    title = f"<b>📋 用户 @{name} 的订单</b> · 第 {page + 1} 页"
+    lines, buttons = order_list.order_rows(orders, "a:od")
+    if nav := page_buttons(f"a:uo:{uid}", page, has_next):
+        buttons.append(nav)
+    buttons.append([("⬅️ 返回用户", f"a:ud:{uid}")])
+    return "\n".join([title, "", *lines]), kb(buttons)
 
 
 def page_admin_admins() -> tuple[str, InlineKeyboardMarkup]:

@@ -32,7 +32,7 @@ jobs:
       # pytest 必须装：test_p2_9_money.py 是 pytest 原生文件，顶层 import pytest，
       # 缺了它这一步直接 ImportError 退出码 1（曾经让 CI 整条变红）。
       - name: Install dev tools
-        run: pip install ruff mypy coverage pytest
+        run: pip install ruff mypy "coverage>=7.10.6" pytest
 
       - name: Lint (ruff)
         run: ruff check main.py gshop tests
@@ -53,57 +53,15 @@ jobs:
             --disable-error-code=no-untyped-call \
             --disable-error-code=type-arg
 
-      - name: Self-check (7231 assertions, no network)
-        run: python tests/test_bot_full.py
-
-      - name: Issue regression tests
-        run: python tests/verify_issues.py
-
-      - name: Extra branch coverage tests
-        run: python tests/test_extra.py
-
-      - name: Deep coverage tests
-        run: python tests/test_coverage_boost.py
-
-      - name: P2 fix regression tests
-        run: python tests/test_p2_fixes.py
-      # v2.8.1: 4 个业务硬伤（补单入口 / 负价兜底 / 拉群接管 / 丢更新）
-      - name: v2.8.1 fix regression tests
-        run: python tests/test_v281_fixes.py
-
-      - name: P2-9 Decimal money tests
-        run: python tests/test_p2_9_money.py
-
-      - name: Version consistency tests
-        run: python tests/test_version_consistency.py
-
-      - name: Deep coverage suite 1
-        run: python tests/test_cov_deep.py
-
-      - name: Deep coverage suite 2
-        run: python tests/test_cov_deep2.py
-
-      - name: Deep coverage suite 3
-        run: python tests/test_cov_deep3.py
+      - name: Offline tests and branch coverage
+        run: |
+          coverage erase
+          coverage run -m pytest
+          coverage combine
+          coverage report --fail-under=85 --skip-covered
 
       - name: Concurrency bench (real lock contention)
         run: python tests/bench_concurrency.py
-
-      # P2-16: coverage gate raised 75% -> 85%, ten suites in one session.
-      - name: Coverage (fail under 85%)
-        run: |
-          coverage erase
-          coverage run --source=gshop,main tests/test_bot_full.py
-          coverage run -a --source=gshop,main tests/test_extra.py
-          coverage run -a --source=gshop,main tests/test_coverage_boost.py
-          coverage run -a --source=gshop,main tests/verify_issues.py
-          coverage run -a --source=gshop,main tests/test_p2_fixes.py
-          coverage run -a --source=gshop,main tests/test_v281_fixes.py
-          coverage run -a --source=gshop,main tests/test_p2_9_money.py
-          coverage run -a --source=gshop,main tests/test_cov_deep.py
-          coverage run -a --source=gshop,main tests/test_cov_deep2.py
-          coverage run -a --source=gshop,main tests/test_cov_deep3.py
-          coverage report --fail-under=85 --skip-covered
 
       - name: Import smoke test
         run: |
@@ -114,3 +72,14 @@ jobs:
           from gshop import chain_watch, grab_service, shop_service, models
           print('imports ok, VERSION =', runtime.VERSION)
           "
+
+      - name: Docker image smoke test
+        if: matrix.python-version == '3.12'
+        run: |
+          docker build -t gshopbot:ci .
+          docker run --rm --network none -e BOT_TOKEN=1:test -e ADMIN_ID=100000000 gshopbot:ci sh -ec '
+            if python -m gshop.healthcheck; then exit 1; fi
+            python -c "import main; from gshop.runtime import db; from gshop.singleton import write_health; write_health(main.HEALTH_FILE, \"ready\"); assert db.list_admins()"
+            python -m gshop.healthcheck
+            python -m gshop.restore verify /app/data/shop.db
+          '

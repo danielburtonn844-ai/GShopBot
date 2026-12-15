@@ -1337,14 +1337,14 @@ async def run():
         conn.commit()
     finally:
         conn.close()
-    orig_chk = service.check_recharge_status
+    orig_chk = service._check_recharge_status
 
     async def _fake_chk(rid, allow_failed=False):
         return False
 
-    service.check_recharge_status = _fake_chk  # 隔离平台单的真实网络请求
+    service._check_recharge_status = _fake_chk  # 隔离平台单的真实网络请求
     await service.check_all_pending_recharges()
-    service.check_recharge_status = orig_chk
+    service._check_recharge_status = orig_chk
     # v2.7.0（审计 N-P0-2）：冷钱包单不再由 check_all_pending_recharges 置 failed。
     # 旧行为会让「用户 3 小时后才从交易所提币」的已付款单永远无法自动入账。
     # 新语义：冷钱包单留在 pending 继续参与链上匹配，超宽限期（72h）才转 expired。
